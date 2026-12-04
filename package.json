@@ -12,7 +12,7 @@
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
-    "eval": "vitest run --config vitest.eval.config.ts --passWithNoTests",
+    "eval": "vitest run --config vitest.eval.config.ts",
     "build": "node scripts/build.mjs",
     "check:dist": "node scripts/check-dist.mjs",
     "check": "npm run typecheck && npm run lint && npm test && npm run eval && npm run check:dist"
