@@ -1,4 +1,4 @@
-import type { FixtureSpec, Step, ToolSpec } from './generator.js';
+import type { FixtureSpec, SessionSpec, Step, ToolSpec } from './generator.js';
 
 const USAGE = { input: 100, output: 50 };
 const step = (model: string, tools: ToolSpec[], usage: typeof USAGE | null = USAGE): Step => ({
@@ -78,5 +78,76 @@ export const subagentsFixture: FixtureSpec = {
         },
       ],
     },
+  ],
+};
+
+const opusUse = (input: number, output: number, extra: { branch?: string; id?: string } = {}): Step => ({
+  response: { model: 'claude-opus-5-5', usage: { input, output }, tools: [], ...extra },
+});
+
+/** Three sessions, two projects, two branches and one response shared by two sessions. */
+export const branchesFixture: FixtureSpec = {
+  seed: 803,
+  sessions: [
+    {
+      id: 'aaaaa1',
+      project: 'alpha',
+      start: '2026-11-01T10:00:00.000Z',
+      main: [
+        opusUse(1000, 0, { branch: 'main' }),
+        opusUse(2000, 0, { branch: 'feat-x', id: 'msg_shared_0001' }),
+        opusUse(0, 100, { branch: 'feat-x' }),
+      ],
+    },
+    {
+      id: 'bbbbb2',
+      project: 'alpha',
+      start: '2026-11-02T10:00:00.000Z',
+      main: [opusUse(2000, 0, { branch: 'feat-x', id: 'msg_shared_0001' }), opusUse(500, 0, { branch: 'feat-x' })],
+    },
+    {
+      id: 'ccccc3',
+      project: 'beta',
+      start: '2026-11-03T10:00:00.000Z',
+      main: [opusUse(250, 0, { branch: 'main' })],
+    },
+  ],
+};
+
+const covSession = (id: string, input: number, start: string, reported: boolean): SessionSpec => ({
+  id,
+  project: 'cov',
+  start,
+  ...(reported ? { costState: { totalCostUSD: 0.01 } } : {}),
+  main: [opusUse(input, 0, { branch: 'main' })],
+});
+
+/** Five one-response sessions: coverage ok, ok, mismatch, partial and no reported cost. */
+export const coverageFixture: FixtureSpec = {
+  seed: 804,
+  sessions: [
+    covSession('cov001', 2250, '2026-11-01T10:00:00.000Z', true),
+    covSession('cov002', 2525, '2026-11-01T11:00:00.000Z', true),
+    covSession('cov003', 2550, '2026-11-01T12:00:00.000Z', true),
+    covSession('cov004', 2000, '2026-11-01T13:00:00.000Z', true),
+    covSession('cov005', 2500, '2026-11-01T14:00:00.000Z', false),
+  ],
+};
+
+const cmpSession = (id: string, input: number, start: string): SessionSpec => ({
+  id,
+  project: 'cmp',
+  start,
+  main: [opusUse(input, 0, { branch: 'main' })],
+});
+
+/** Two sessions per side, one opus response each: A costs 0.01 and 0.03, B costs 0.005 and 0.007. */
+export const compareFixture: FixtureSpec = {
+  seed: 805,
+  sessions: [
+    cmpSession('sess01', 2500, '2026-11-01T10:00:00.000Z'),
+    cmpSession('sess02', 7500, '2026-11-01T11:00:00.000Z'),
+    cmpSession('sess03', 1250, '2026-11-01T12:00:00.000Z'),
+    cmpSession('sess04', 1750, '2026-11-01T13:00:00.000Z'),
   ],
 };
