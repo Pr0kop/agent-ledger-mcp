@@ -9,7 +9,8 @@ export type LogEvent =
   | 'salt_replaced'
   | 'tool_failed'
   | 'duplicate_session_id'
-  | 'server_start_failed';
+  | 'server_start_failed'
+  | 'server_failed';
 
 export type LogFields = Record<string, number | boolean>;
 

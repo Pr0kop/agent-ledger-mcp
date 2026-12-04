@@ -13,7 +13,9 @@
     "lint": "eslint .",
     "test": "vitest run",
     "eval": "vitest run --config vitest.eval.config.ts --passWithNoTests",
-    "check": "npm run typecheck && npm run lint && npm test && npm run eval"
+    "build": "node scripts/build.mjs",
+    "check:dist": "node scripts/check-dist.mjs",
+    "check": "npm run typecheck && npm run lint && npm test && npm run eval && npm run check:dist"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",
