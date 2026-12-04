@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import { COST_BASIS, unverifiedModels, type CostTotals } from '../cost.js';
+import type { Fingerprinter } from '../fingerprint.js';
 import type { Transcript } from '../ledger.js';
 import type { PricingTable } from '../pricing.js';
+import type { LabelMode } from '../types.js';
 
 export const TokenCountsSchema = z
   .object({
@@ -54,4 +56,11 @@ export function costWarnings(t: CostTotals, table: PricingTable, overrideInvalid
   if (t.unpricedWebSearch > 0) out.push(W.webSearch(t.unpricedWebSearch));
   if (overrideInvalid) out.push(W.overrideInvalid);
   return out;
+}
+
+export interface ReportContext {
+  pricing: PricingTable;
+  labels: LabelMode;
+  fp: Fingerprinter;
+  overrideInvalid: boolean;
 }
