@@ -33,3 +33,50 @@ export const loopsFixture: FixtureSpec = {
     },
   ],
 };
+
+/** One main transcript and two subagents: cost split, cache writes, a tool error, a compaction. */
+export const subagentsFixture: FixtureSpec = {
+  seed: 802,
+  sessions: [
+    {
+      id: 'subag1',
+      project: 'subag-proj',
+      costState: { totalCostUSD: 0.047 },
+      main: [
+        { human: 'string' },
+        { response: { model: 'claude-opus-5-5', usage: { input: 1000, output: 200 }, tools: [{ name: 'Task' }] } },
+        { turnDuration: 60000 },
+        { compact: true },
+        { response: { model: 'claude-opus-5-5', usage: { input: 500, output: 100, cache_read: 10000 }, tools: [{ name: 'Read', input: 'x' }] } },
+        { response: { model: '<synthetic>', usage: { input: 0, output: 0 } } },
+        { turnDuration: 30000 },
+      ],
+      subagents: [
+        {
+          id: 'explore01',
+          agentType: 'Explore',
+          model: 'claude-sonnet-5-5',
+          spawnDepth: 1,
+          steps: [
+            { response: { model: 'claude-sonnet-5-5', usage: { input: 2000, output: 400, cache_write_5m: 4000 }, tools: [{ name: 'Grep', input: 'g' }] } },
+          ],
+        },
+        {
+          id: 'gp02',
+          agentType: 'general-purpose',
+          model: 'claude-opus-5-5',
+          spawnDepth: 2,
+          steps: [
+            {
+              response: {
+                model: 'claude-opus-5-5',
+                usage: { input: 1000, output: 100, cache_write_1h: 1000 },
+                tools: [{ name: 'Read', input: 'x', error: 'nf' }],
+              },
+            },
+          ],
+        },
+      ],
+    },
+  ],
+};
