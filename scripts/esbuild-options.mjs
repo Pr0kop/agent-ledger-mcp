@@ -1,4 +1,4 @@
-export const ENTRIES = { server: 'src/bin/server.ts' };
+export const ENTRIES = { server: 'src/bin/server.ts', cli: 'src/bin/cli.ts' };
 
 export function options(outdir) {
   return {
