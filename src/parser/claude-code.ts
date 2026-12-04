@@ -1,5 +1,6 @@
 import { createReadStream } from 'node:fs';
 import { canonicalJson, type Fingerprinter } from '../fingerprint.js';
+import { OTHER, SAFE_ID, SAFE_MODEL } from '../safe.js';
 import type {
   CostStateEvent,
   FileSummary,
@@ -38,14 +39,11 @@ export const MISSING_FIELD_KEYS: readonly string[] = [
   'usage.cache_creation.split',
 ];
 
-const OTHER = '(other)';
 const SAFE_STAT = /^[A-Za-z0-9_.-]{1,40}$/;
-const SAFE_MODEL = /^[A-Za-z0-9_.:()<> -]{1,60}$/;
 const SAFE_TS = /^[0-9TZ:.+-]{10,40}$/;
 const KNOWN_CACHE_CREATION_KEYS = ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'];
 const KNOWN_SERVER_TOOL_KEYS = ['web_search_requests', 'web_fetch_requests'];
 const SAFE_TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
-const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 // eslint-disable-next-line no-control-regex -- the control range is the point of this check
 const SAFE_BRANCH = /^[^\u0000-\u001f\u007f]{1,200}$/;
 const TITLE_MAX = 80;
