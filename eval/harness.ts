@@ -56,6 +56,7 @@ export async function startHarness(
       pricingOverridePath: join(configDir, 'pricing.json'),
       sessionIdEnv: o.sessionIdEnv ?? null,
       cwd: o.cwd ?? '/nonexistent',
+      relativePathsIgnored: 0,
       ...o.configPatch,
     };
     const logger = createMemoryLogger();
@@ -91,9 +92,12 @@ export async function startHarness(
       fixture,
       dirs: { root, claudeDir: config.claudeDir, configDir: config.configDir, cacheDir: config.cacheDir },
       async close() {
-        await client.close();
-        await server.close();
-        await rm(root, { recursive: true, force: true });
+        try {
+          await client.close();
+          await server.close();
+        } finally {
+          await rm(root, { recursive: true, force: true });
+        }
       },
     };
   } catch (error) {

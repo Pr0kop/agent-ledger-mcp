@@ -11,6 +11,8 @@ const fail = (error: unknown): never => {
   }
   process.exit(1);
 };
+// A closed stderr fails with EPIPE as an error event; the report on stdout still counts.
+process.stderr.on('error', () => undefined);
 process.on('uncaughtException', fail);
 process.on('unhandledRejection', fail);
 

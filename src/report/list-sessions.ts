@@ -15,6 +15,7 @@ import { DEFAULT_LOOP_OPTIONS, sessionFindings } from '../loops.js';
 import type { ResponseEvent } from '../types.js';
 import { CostBasisSchema, costWarnings, TokenCountsSchema, W, type ReportContext } from './common.js';
 import { sessionBranch } from './session-cost.js';
+import { byString } from '../order.js';
 
 export interface ListParams {
   project?: string;
@@ -98,8 +99,6 @@ export function parseDateBound(value: string, kind: 'since' | 'until'): number |
   const ms = Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
 }
-
-const byString = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 interface Matched {
   s: Session;

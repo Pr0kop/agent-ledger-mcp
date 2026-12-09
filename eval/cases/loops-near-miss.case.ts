@@ -8,6 +8,16 @@ const call = (tool: ToolSpec): Step => ({
 const bashRun = (n: number): Step[] => Array.from({ length: n }, () => call({ name: 'Bash' }));
 
 // Defaults: min_repeats 3, window 15 calls; R3 needs 4 contiguous failing calls of one tool.
+// Each block below misses its rule by one step, so the expected result is no finding at all:
+// - R1 counts min_repeats equal calls whose positions fit in one window (first to last at most
+//   window - 1 = 14 apart). Read(a) sits at 0, 20 and 40: any two are 20 apart, so no window holds
+//   even two of them. With 6 Bash calls between instead of 19 (Read at 0, 7 and 14) it would fire.
+// - R1 for Glob(g): 2 equal calls, one below min_repeats 3.
+// - R2 counts min_repeats equal error fingerprints; the three failing Bash calls have distinct
+//   errors (e1, e2, e3), so each error occurs once.
+// - R3 counts a run of failing calls of one tool: the run is 3 long, one below 4.
+// - The subagent's two Read(a) calls would make a loop with the main transcript's, but every
+//   transcript is analysed alone, and alone they are one below min_repeats.
 export default defineCase({
   name: 'loops-near-miss',
   fixture: {

@@ -43,6 +43,25 @@ export function decodeCursor(cursor: string, key: string): number | null {
 }
 
 /**
+ * Builds the result with nothing left out (`cut` 0), then with one more entry left out per try,
+ * until its JSON, the warning included, fits MAX_RESULT_BYTES or `maxCut` is reached; the last try
+ * is then returned. A shortened result ends with `warning(cut)`, which names what that cut left out.
+ * `build` returns a new object per call.
+ */
+export function shortenToFit<R extends { warnings: string[] }>(
+  build: (cut: number) => R,
+  maxCut: number,
+  warning: (cut: number) => string,
+): R {
+  let result = build(0);
+  for (let cut = 1; cut <= maxCut && Buffer.byteLength(JSON.stringify(result)) > MAX_RESULT_BYTES; cut += 1) {
+    result = build(cut);
+    result.warnings.push(warning(cut));
+  }
+  return result;
+}
+
+/**
  * Builds the page at `offset` with at most `limit` items, then drops items from its end while the
  * result's JSON exceeds MAX_RESULT_BYTES. A single item is returned even when it alone is larger.
  */

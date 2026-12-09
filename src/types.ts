@@ -14,6 +14,20 @@ export interface ToolCallEvent {
   fingerprint: string;
 }
 
+/**
+ * Reasons a response's usage may not cover everything that was billed for it. Such a response is
+ * still priced from its usage, and the cost it adds to is reported as a lower bound.
+ */
+export const USAGE_GAPS = [
+  'iterations_multi', // usage.iterations lists more than one entry
+  'iterations_other_type', // an iterations entry has a type other than message
+  'iterations_mismatch', // a single iterations entry whose token counts differ from the usage
+  'geo_non_global', // usage.inference_geo is a string other than global
+  'cache_tier_unknown', // usage.cache_creation holds tokens in an unknown ephemeral tier
+  'usage_count_invalid', // a token or web search count is present but not a whole number from 0 to 1e9 (left out of the price)
+] as const;
+export type UsageGap = (typeof USAGE_GAPS)[number];
+
 export interface ResponseEvent {
   msgId: string;
   model: string;
@@ -24,6 +38,7 @@ export interface ResponseEvent {
   gitBranch: string | null; // '' becomes null
   isSidechain: boolean;
   toolCalls: ToolCallEvent[]; // block order
+  usageGaps: UsageGap[]; // in USAGE_GAPS order; empty for the usual usage shape
 }
 
 export interface ToolResultEvent {
@@ -57,6 +72,7 @@ export interface ParseStats {
   missingFields: Record<string, number>; // keys from MISSING_FIELD_KEYS (exported by the parser)
   unknownUsageKeys: Record<string, number>; // message.usage keys outside USAGE_KEYS (exported by the parser)
   usageMismatch: number; // lines whose usage differs from the first line of the same message.id
+  iterationTypes: Record<string, number>; // type of every usage.iterations entry, per response ('(none)' when absent)
 }
 
 export interface FileSummary {

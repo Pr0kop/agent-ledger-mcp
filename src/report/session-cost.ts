@@ -14,6 +14,8 @@ import { allResponses, transcriptsOf, type Session, type Transcript } from '../l
 import { branchLabel, projectLabel } from '../labels.js';
 import type { Resolved } from '../resolve.js';
 import { costWarnings, CostBasisSchema, dataWarnings, ResolvedSchema, TokenCountsSchema, W, type ReportContext } from './common.js';
+import { byString } from '../order.js';
+import { USAGE_GAPS } from '../types.js';
 
 const MAX_SUBAGENTS = 20;
 const MAX_TOOLS = 10;
@@ -104,8 +106,6 @@ export function sessionBranch(s: Session): { branch: string | null; branchCount:
   return { branch: first, branchCount: seen.size };
 }
 
-const byString = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
-
 function dominantModel(t: Transcript): string | null {
   if (t.metaModel !== null) return t.metaModel;
   const counts = new Map<string, number>();
@@ -121,7 +121,7 @@ function dominantModel(t: Transcript): string | null {
   return best;
 }
 
-function topTools(ts: Transcript[]): SessionCostResult['top_tools'] {
+function topTools(ts: Transcript[], limit: number): SessionCostResult['top_tools'] {
   const stats = new Map<string, { calls: number; errors: number }>();
   for (const t of ts) {
     const failed = new Set(t.summary.toolResults.filter((r) => r.isError).map((r) => r.toolUseId));
@@ -137,7 +137,7 @@ function topTools(ts: Transcript[]): SessionCostResult['top_tools'] {
   return [...stats]
     .map(([name, v]) => ({ name, calls: v.calls, errors: v.errors }))
     .sort((a, b) => b.calls - a.calls || byString(a.name, b.name))
-    .slice(0, MAX_TOOLS);
+    .slice(0, limit);
 }
 
 function modelRows(totals: CostTotals): SessionCostResult['models'] {
@@ -160,11 +160,19 @@ function modelRows(totals: CostTotals): SessionCostResult['models'] {
     .map(({ nano, ...rest }) => ({ ...rest, cost_usd: nano === null ? null : usd(nano) }));
 }
 
+/** How many subagents and tools a result lists; a smaller limit keeps a result within the size cap. */
+export interface SessionCostLimits {
+  subagents: number;
+  tools: number;
+}
+export const SESSION_COST_LIMITS: SessionCostLimits = { subagents: MAX_SUBAGENTS, tools: MAX_TOOLS };
+
 export function buildSessionCost(
   s: Session,
   p: { includeSubagents: boolean },
   ctx: ReportContext,
   extra: { resolved: Resolved | null; title: string | null },
+  limits: SessionCostLimits = SESSION_COST_LIMITS,
 ): SessionCostResult {
   const ts = transcriptsOf(s, p.includeSubagents);
   const totals = sumResponses(allResponses(s, p.includeSubagents), ctx.pricing);
@@ -179,15 +187,26 @@ export function buildSessionCost(
         .map((t) => ({ t, nano: sumResponses(t.owned, ctx.pricing).nano }))
         .sort((a, b) => b.nano - a.nano || byString(a.t.agentId ?? '', b.t.agentId ?? ''))
     : [];
-  const listed = subs.slice(0, MAX_SUBAGENTS);
-  const rest = subs.slice(MAX_SUBAGENTS);
+  const listed = subs.slice(0, limits.subagents);
+  const rest = subs.slice(limits.subagents);
 
   const start = s.start;
   const end = s.end;
   const wallMs = start !== null && end !== null ? Date.parse(end) - Date.parse(start) : Number.NaN;
 
   const warnings = [...dataWarnings(ts), ...costWarnings(totals, ctx.pricing, ctx.overrideInvalid)];
-  if (reconciliation?.status === 'partial') warnings.push(W.partial(reconciliation.coverage));
+  if (reconciliation?.status === 'partial') {
+    // The clauses point at this result's unpriced_models and warnings, and, without subagents, at
+    // the subagent responses the reconciliation counts but this result leaves out.
+    const subagentTotals = p.includeSubagents ? null : sumResponses(s.subagents.flatMap((t) => t.owned), ctx.pricing);
+    warnings.push(
+      W.partial(reconciliation.coverage, {
+        unpriced: totals.unpricedResponses > 0 || totals.missingUsage > 0 || totals.unpricedWebSearch > 0,
+        lowerBound: USAGE_GAPS.some((gap) => totals.usageGaps[gap] > 0),
+        subagentsLeftOut: subagentTotals !== null && !isComplete(subagentTotals),
+      }),
+    );
+  }
   if (reconciliation?.status === 'mismatch') warnings.push(W.mismatch(reconciliation.coverage));
 
   const sb = sessionBranch(s);
@@ -234,7 +253,7 @@ export function buildSessionCost(
       write_5m_tokens: totals.tokens.cache_write_5m,
       write_1h_tokens: totals.tokens.cache_write_1h,
     },
-    top_tools: topTools(ts),
+    top_tools: topTools(ts, limits.tools),
     compactions: s.main.summary.compactions.length,
     reconciliation,
     shared_responses: ts.reduce((n, t) => n + t.sharedDropped, 0),

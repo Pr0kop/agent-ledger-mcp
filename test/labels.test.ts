@@ -3,6 +3,7 @@ import { createFingerprinter } from '../src/fingerprint.js';
 import { branchLabel, createTitleReader, labelMatches, projectLabel } from '../src/labels.js';
 import type { Transcript } from '../src/ledger.js';
 import type { TranscriptAdapter } from '../src/parser/adapter.js';
+import { transcript } from './helpers.js';
 
 const fp = createFingerprinter(Buffer.alloc(32, 1));
 
@@ -14,7 +15,7 @@ function adapterWith(readTitle: TranscriptAdapter['readTitle']): TranscriptAdapt
     readTitle,
   };
 }
-const tr = (path: string, mtimeMs: number): Transcript => ({ path, mtimeMs }) as Transcript;
+const tr = (path: string, mtimeMs: number): Transcript => transcript([], { path, mtimeMs });
 
 describe('labels', () => {
   it('shows plain labels in basic and full and fingerprints in none', () => {
@@ -35,6 +36,13 @@ describe('labels', () => {
     expect(labelMatches('alpha', null, 'project', 'none', fp)).toBe(false);
     expect(labelMatches('b-ed1bc46e4bbe', 'alpha', 'branch', 'none', fp)).toBe(true);
     expect(labelMatches('b-ed1bc46e4bbe', 'alpha', 'project', 'none', fp)).toBe(false);
+    // In full (as in basic) the label is the plain name, so only the plain name matches.
+    expect(labelMatches('alpha', 'alpha', 'project', 'full', fp)).toBe(true);
+    expect(labelMatches('main', 'main', 'branch', 'full', fp)).toBe(true);
+    expect(labelMatches('p-c6f5ebbce1cb', 'alpha', 'project', 'full', fp)).toBe(false);
+    expect(labelMatches('b-ed1bc46e4bbe', 'alpha', 'branch', 'full', fp)).toBe(false);
+    expect(labelMatches('beta', 'alpha', 'project', 'full', fp)).toBe(false);
+    expect(labelMatches('alpha', null, 'branch', 'full', fp)).toBe(false);
   });
 });
 
@@ -48,6 +56,11 @@ describe('createTitleReader', () => {
     await read(tr('/a', 2));
     await read(tr('/b', 1));
     expect(readTitle).toHaveBeenCalledTimes(3);
+    // One entry per path: a newer mtime replaces the older one instead of adding to it.
+    await read(tr('/a', 1));
+    expect(readTitle).toHaveBeenCalledTimes(4);
+    await read(tr('/a', 1));
+    expect(readTitle).toHaveBeenCalledTimes(4);
   });
 
   it('memoises a null title', async () => {
@@ -66,10 +79,13 @@ describe('createTitleReader', () => {
       .mockResolvedValueOnce('later title');
     const read = createTitleReader(adapterWith(readTitle));
     const stderr = vi.spyOn(process.stderr, 'write');
-    expect(await read(tr('/a', 1))).toBeNull();
-    expect(await read(tr('/a', 1))).toBe('later title');
-    expect(readTitle).toHaveBeenCalledTimes(2);
-    expect(stderr).not.toHaveBeenCalled();
-    stderr.mockRestore();
+    try {
+      expect(await read(tr('/a', 1))).toBeNull();
+      expect(await read(tr('/a', 1))).toBe('later title');
+      expect(readTitle).toHaveBeenCalledTimes(2);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      stderr.mockRestore();
+    }
   });
 });

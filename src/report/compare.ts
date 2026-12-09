@@ -120,8 +120,6 @@ function rawSide(sessions: Session[], ctx: ReportContext): Raw {
   };
 }
 
-const METRICS: Metric[] = ['cost_usd', 'responses', 'tool_calls', 'cache_hit_rate', 'subagent_share', 'loop_findings'];
-
 function roundStat(m: Metric, s: Stat): Stat {
   const r = roundFor(m);
   return { mean: r(s.mean), median: r(s.median), min: r(s.min), max: r(s.max) };
@@ -151,12 +149,19 @@ export function buildCompare(a: Session[], b: Session[], ctx: ReportContext, res
   const rawA = rawSide(a, ctx);
   const rawB = rawSide(b, ctx);
   const totals = sumResponses([...a, ...b].flatMap((s) => allResponses(s, true)), ctx.pricing);
-  const d = {} as CompareResult['delta'];
-  for (const m of METRICS) d[m] = delta(m, rawA[m], rawB[m]);
+  const change = (m: Metric): z.infer<typeof DeltaSchema> => delta(m, rawA[m], rawB[m]);
   return {
     a: side(a, rawA),
     b: side(b, rawB),
-    delta: d,
+    // Spelled out, so the compiler checks that every metric has its delta.
+    delta: {
+      cost_usd: change('cost_usd'),
+      responses: change('responses'),
+      tool_calls: change('tool_calls'),
+      cache_hit_rate: change('cache_hit_rate'),
+      subagent_share: change('subagent_share'),
+      loop_findings: change('loop_findings'),
+    },
     caveat: a.length < MIN_SESSIONS_FOR_NO_CAVEAT || b.length < MIN_SESSIONS_FOR_NO_CAVEAT ? CAVEAT : null,
     cost_complete: isComplete(totals),
     unpriced_models: totals.unpriced,

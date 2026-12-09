@@ -1,18 +1,20 @@
 import { createReadStream } from 'node:fs';
 import { canonicalJson, type Fingerprinter } from '../fingerprint.js';
-import { OTHER, SAFE_ID, SAFE_MODEL } from '../safe.js';
-import type {
-  CostStateEvent,
-  FileSummary,
-  ModelUsageEntry,
-  ResponseEvent,
-  TokenCounts,
-  ToolCallEvent,
-  ToolResultEvent,
+import { OTHER, SAFE_ID, SAFE_MODEL, SAFE_TOOL } from '../safe.js';
+import {
+  USAGE_GAPS,
+  type CostStateEvent,
+  type FileSummary,
+  type ModelUsageEntry,
+  type ResponseEvent,
+  type TokenCounts,
+  type ToolCallEvent,
+  type ToolResultEvent,
+  type UsageGap,
 } from '../types.js';
 import type { TranscriptAdapter } from './adapter.js';
 
-export const PARSER_VERSION = 1; // bump on any FileSummary change
+export const PARSER_VERSION = 5; // bump on any FileSummary change
 
 export const USAGE_KEYS: readonly string[] = [
   'input_tokens',
@@ -23,6 +25,11 @@ export const USAGE_KEYS: readonly string[] = [
   'speed',
   'service_tier',
   'server_tool_use',
+  'iterations',
+  'inference_geo',
+  // A breakdown of output_tokens (such as the thinking tokens among them), not tokens on top of
+  // them: pricing output_tokens already covers it, so it is known and not priced again.
+  'output_tokens_details',
 ];
 
 export const MISSING_FIELD_KEYS: readonly string[] = [
@@ -37,21 +44,34 @@ export const MISSING_FIELD_KEYS: readonly string[] = [
   'tool_result.tool_use_id',
   'cost-state.totalCostUSD',
   'usage.cache_creation.split',
+  'usage.server_tool_use.web_search_requests',
+  'system.durationMs',
+  'user.timestamp',
+  'system.timestamp',
+  'tool_use.id',
 ];
 
 const SAFE_STAT = /^[A-Za-z0-9_.-]{1,40}$/;
-const SAFE_TS = /^[0-9TZ:.+-]{10,40}$/;
+/** An ISO date and time; a value that passes is stored as `new Date(ms).toISOString()`. */
+const SAFE_TS = /^\d{4}-\d{2}-\d{2}T[0-9Z:.+-]{1,29}$/;
 const KNOWN_CACHE_CREATION_KEYS = ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'];
 const KNOWN_SERVER_TOOL_KEYS = ['web_search_requests', 'web_fetch_requests'];
-const SAFE_TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
-// eslint-disable-next-line no-control-regex -- the control range is the point of this check
-const SAFE_BRANCH = /^[^\u0000-\u001f\u007f]{1,200}$/;
+const ITERATION_TOKEN_KEYS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'] as const;
+/** Branch and project folder names: no control or format characters and no line or paragraph separators. */
+const SAFE_BRANCH = /^[^\p{Cc}\p{Cf}\u2028\u2029]{1,200}$/u;
 const TITLE_MAX = 80;
 
 type Obj = Record<string, unknown>;
 
 const isObj = (value: unknown): value is Obj => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isNum = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
+/** Token and request counts and durations: anything else is rejected and left out of the price. */
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+/** Far above what one response can use; a larger token or request count is rejected, so sums stay exact. */
+const MAX_PER_RESPONSE = 1e9;
+const isTokenCount = (value: unknown): value is number => isCount(value) && value <= MAX_PER_RESPONSE;
+/** A count that is there but rejected; an absent or null one is only a missing field. */
+const isRejectedCount = (value: unknown): boolean => value !== undefined && value !== null && !isTokenCount(value);
 const safeStat = (value: string): string => (SAFE_STAT.test(value) ? value : OTHER);
 const safeBranch = (value: unknown): string | null =>
   typeof value !== 'string' || value === '' ? null : SAFE_BRANCH.test(value) ? value : OTHER;
@@ -67,11 +87,16 @@ function toRecord(map: Map<string, number>): Record<string, number> {
 
 function timestampOf(record: Obj): string | null {
   const ts = record.timestamp;
-  return typeof ts === 'string' && SAFE_TS.test(ts) && Number.isFinite(Date.parse(ts)) ? ts : null;
+  if (typeof ts !== 'string' || !SAFE_TS.test(ts)) return null;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-/** Splits a file into lines on the byte level so an unterminated final segment is known. */
-async function* readLines(path: string): AsyncGenerator<{ text: string; terminated: boolean }> {
+/**
+ * Splits a file into lines on the byte level so an unterminated final segment is known. A yielded
+ * buffer may share memory with the read chunk: use it before asking for the next line.
+ */
+async function* readLines(path: string): AsyncGenerator<{ bytes: Buffer; terminated: boolean }> {
   let pending: Buffer[] = [];
   for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) {
     let start = 0;
@@ -81,15 +106,17 @@ async function* readLines(path: string): AsyncGenerator<{ text: string; terminat
         if (start < chunk.length) pending.push(chunk.subarray(start));
         break;
       }
-      pending.push(chunk.subarray(start, index));
-      yield { text: Buffer.concat(pending).toString('utf8'), terminated: true };
+      const piece = chunk.subarray(start, index);
+      yield { bytes: pending.length === 0 ? piece : Buffer.concat([...pending, piece]), terminated: true };
       pending = [];
       start = index + 1;
     }
   }
   const rest = Buffer.concat(pending);
-  if (rest.length > 0) yield { text: rest.toString('utf8'), terminated: false };
+  if (rest.length > 0) yield { bytes: rest, terminated: false };
 }
+
+const AI_TITLE = Buffer.from('"ai-title"');
 
 interface Draft {
   response: ResponseEvent;
@@ -98,50 +125,103 @@ interface Draft {
   toolIds: Set<string>;
 }
 
-function mapUsage(
-  usage: Obj,
-  missing: Map<string, number>,
-  unknown: Map<string, number>,
-): TokenCounts {
+interface ParseMaps {
+  missing: Map<string, number>;
+  unknown: Map<string, number>;
+  iterationTypes: Map<string, number>;
+}
+
+/**
+ * Flags the usage shapes whose billed tokens may exceed the top-level counts (see USAGE_GAPS).
+ * The usual shape, one `message` entry equal to the top level and geo `global`, gives none.
+ */
+function iterationGaps(raw: unknown, top: Record<(typeof ITERATION_TOKEN_KEYS)[number], number>, m: ParseMaps, gaps: Set<UsageGap>): void {
+  if (!Array.isArray(raw)) return;
+  if (raw.length > 1) gaps.add('iterations_multi');
+  for (const entry of raw) {
+    const type = isObj(entry) && typeof entry.type === 'string' ? safeStat(entry.type) : '(none)';
+    bump(m.iterationTypes, type);
+    if (type !== 'message') gaps.add('iterations_other_type');
+  }
+  const only: unknown = raw[0];
+  if (raw.length === 1 && isObj(only) && ITERATION_TOKEN_KEYS.some((key) => isTokenCount(only[key]) && only[key] !== top[key])) {
+    gaps.add('iterations_mismatch');
+  }
+}
+
+function mapUsage(usage: Obj, m: ParseMaps): { tokens: TokenCounts; gaps: UsageGap[]; webSearchRequests: number } {
+  const gaps = new Set<UsageGap>();
+  // A rejected count is left out of the price (used as 0, or a cache write split replaced from the
+  // total), so the response's cost is a lower bound.
+  const check = (value: unknown): void => {
+    if (isRejectedCount(value)) gaps.add('usage_count_invalid');
+  };
   const tokens = (key: string): number => {
     const value = usage[key];
-    if (isNum(value)) return value;
-    bump(missing, `usage.${key}`);
+    if (isTokenCount(value)) return value;
+    bump(m.missing, `usage.${key}`);
+    check(value);
     return 0;
   };
   const input = tokens('input_tokens');
   const output = tokens('output_tokens');
   const cacheRead = tokens('cache_read_input_tokens');
   const total = usage.cache_creation_input_tokens;
-  const totalOk = isNum(total);
-  if (!totalOk) bump(missing, 'usage.cache_creation_input_tokens');
+  const totalOk = isTokenCount(total);
+  if (!totalOk) {
+    bump(m.missing, 'usage.cache_creation_input_tokens');
+    check(total);
+  }
 
   let write5m: number;
   let write1h = 0;
   const split = usage.cache_creation;
   if (isObj(split)) {
-    write5m = isNum(split.ephemeral_5m_input_tokens) ? split.ephemeral_5m_input_tokens : 0;
-    write1h = isNum(split.ephemeral_1h_input_tokens) ? split.ephemeral_1h_input_tokens : 0;
+    write5m = isTokenCount(split.ephemeral_5m_input_tokens) ? split.ephemeral_5m_input_tokens : 0;
+    write1h = isTokenCount(split.ephemeral_1h_input_tokens) ? split.ephemeral_1h_input_tokens : 0;
+    check(split.ephemeral_5m_input_tokens);
+    check(split.ephemeral_1h_input_tokens);
     if (totalOk && write5m + write1h !== total) {
       write5m = Math.max(0, write5m + (total - write5m - write1h));
-      bump(missing, 'usage.cache_creation.split');
+      bump(m.missing, 'usage.cache_creation.split');
     }
-    for (const key of Object.keys(split)) {
-      if (!KNOWN_CACHE_CREATION_KEYS.includes(key)) bump(unknown, safeStat(`cache_creation.${key}`));
+    for (const [key, value] of Object.entries(split)) {
+      if (KNOWN_CACHE_CREATION_KEYS.includes(key)) continue;
+      bump(m.unknown, `cache_creation.${safeStat(key)}`);
+      // The split repair above folds such tokens into 5 minute writes.
+      if (key.startsWith('ephemeral_') && typeof value === 'number' && value > 0) gaps.add('cache_tier_unknown');
     }
   } else {
     write5m = totalOk ? total : 0;
   }
+  let webSearchRequests = 0;
   const tool = usage.server_tool_use;
   if (isObj(tool)) {
+    if (isTokenCount(tool.web_search_requests)) webSearchRequests = tool.web_search_requests;
+    else if (tool.web_search_requests !== undefined) {
+      bump(m.missing, 'usage.server_tool_use.web_search_requests');
+      check(tool.web_search_requests);
+    }
     for (const key of Object.keys(tool)) {
-      if (!KNOWN_SERVER_TOOL_KEYS.includes(key)) bump(unknown, safeStat(`server_tool_use.${key}`));
+      if (!KNOWN_SERVER_TOOL_KEYS.includes(key)) bump(m.unknown, `server_tool_use.${safeStat(key)}`);
     }
   }
   for (const key of Object.keys(usage)) {
-    if (!USAGE_KEYS.includes(key)) bump(unknown, safeStat(key));
+    if (!USAGE_KEYS.includes(key)) bump(m.unknown, safeStat(key));
   }
-  return { input, output, cache_read: cacheRead, cache_write_5m: write5m, cache_write_1h: write1h };
+  const top = {
+    input_tokens: input,
+    output_tokens: output,
+    cache_read_input_tokens: cacheRead,
+    cache_creation_input_tokens: totalOk ? total : 0,
+  };
+  iterationGaps(usage.iterations, top, m, gaps);
+  if (typeof usage.inference_geo === 'string' && usage.inference_geo !== 'global') gaps.add('geo_non_global');
+  return {
+    tokens: { input, output, cache_read: cacheRead, cache_write_5m: write5m, cache_write_1h: write1h },
+    gaps: USAGE_GAPS.filter((g) => gaps.has(g)),
+    webSearchRequests,
+  };
 }
 
 function errorText(content: unknown): string {
@@ -214,6 +294,8 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
   const recordTypes = new Map<string, number>();
   const missing = new Map<string, number>();
   const unknownUsage = new Map<string, number>();
+  const iterationTypes = new Map<string, number>();
+  const maps: ParseMaps = { missing, unknown: unknownUsage, iterationTypes };
 
   let firstTs: string | null = null;
   let lastTs: string | null = null;
@@ -229,7 +311,8 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
   let costState: CostStateEvent | null = null;
   let order = 0;
 
-  for await (const { text, terminated } of readLines(path)) {
+  for await (const { bytes, terminated } of readLines(path)) {
+    const text = bytes.toString('utf8');
     if (text.trim() === '') continue;
     lines++;
     let record: Obj | null = null;
@@ -256,7 +339,8 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
     if (!cwdSeen && typeof record.cwd === 'string' && record.cwd !== '') {
       cwdSeen = true;
       const segments = record.cwd.split(/[/\\]/).filter((s) => s !== '');
-      firstCwdBasename = segments[segments.length - 1] ?? null;
+      // Shown as the project name in basic and full mode, so filtered like a branch name.
+      firstCwdBasename = safeBranch(segments[segments.length - 1]);
     }
     firstGitBranch ??= safeBranch(record.gitBranch);
     if (version === null && typeof record.version === 'string' && record.version !== '') {
@@ -282,11 +366,13 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
         let usage: TokenCounts | null = null;
         let speed = 'standard';
         let webSearchRequests = 0;
+        let usageGaps: UsageGap[] = [];
         if (isObj(usageRaw)) {
-          usage = mapUsage(usageRaw, missing, unknownUsage);
+          const mapped = mapUsage(usageRaw, maps);
+          usage = mapped.tokens;
+          usageGaps = mapped.gaps;
+          webSearchRequests = mapped.webSearchRequests;
           if (typeof usageRaw.speed === 'string' && usageRaw.speed !== '') speed = safeStat(usageRaw.speed);
-          const tool = usageRaw.server_tool_use;
-          if (isObj(tool) && isNum(tool.web_search_requests)) webSearchRequests = tool.web_search_requests;
         } else {
           bump(missing, 'assistant.message.usage');
         }
@@ -302,6 +388,7 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
             gitBranch: safeBranch(record.gitBranch),
             isSidechain: record.isSidechain === true,
             toolCalls: [],
+            usageGaps,
           },
           calls: [],
           firstUsage: canonicalJson(usageRaw),
@@ -318,7 +405,9 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
         for (const block of content) {
           if (!isObj(block) || block.type !== 'tool_use' || typeof block.name !== 'string') continue;
           const toolUseId = typeof block.id === 'string' && SAFE_ID.test(block.id) ? block.id : '';
-          if (toolUseId !== '') {
+          if (toolUseId === '') {
+            bump(missing, 'tool_use.id');
+          } else {
             if (draft.toolIds.has(toolUseId)) continue;
             draft.toolIds.add(toolUseId);
           }
@@ -354,12 +443,18 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
         }
       }
       const humanShape = typeof content === 'string' || (Array.isArray(content) && !hasResult);
-      if (humanShape && record.isMeta !== true && record.isCompactSummary !== true && ts !== null) {
-        humanTurns.push(ts);
+      if (humanShape && record.isMeta !== true && record.isCompactSummary !== true) {
+        if (ts === null) bump(missing, 'user.timestamp');
+        else humanTurns.push(ts);
       }
     } else if (type === 'system') {
-      if (record.subtype === 'turn_duration' && isNum(record.durationMs)) turnDurationsMs.push(record.durationMs);
-      else if (record.subtype === 'compact_boundary' && ts !== null) compactions.push(ts);
+      if (record.subtype === 'turn_duration') {
+        if (isCount(record.durationMs)) turnDurationsMs.push(record.durationMs);
+        else bump(missing, 'system.durationMs');
+      } else if (record.subtype === 'compact_boundary') {
+        if (ts === null) bump(missing, 'system.timestamp');
+        else compactions.push(ts);
+      }
     } else if (type === 'cost-state') {
       const state = readCostState(record);
       if (state === null) bump(missing, 'cost-state.totalCostUSD');
@@ -396,6 +491,7 @@ async function parseFile(path: string, fp: Fingerprinter): Promise<FileSummary> 
       missingFields: toRecord(missing),
       unknownUsageKeys: toRecord(unknownUsage),
       usageMismatch,
+      iterationTypes: toRecord(iterationTypes),
     },
   };
 }
@@ -408,10 +504,11 @@ function cleanTitle(raw: string): string | null {
 
 async function readTitle(path: string): Promise<string | null> {
   let title: string | null = null;
-  for await (const { text } of readLines(path)) {
-    if (!text.includes('"ai-title"')) continue;
+  for await (const { bytes } of readLines(path)) {
+    // Most lines are not titles: test the bytes before decoding the line.
+    if (!bytes.includes(AI_TITLE)) continue;
     try {
-      const parsed: unknown = JSON.parse(text);
+      const parsed: unknown = JSON.parse(bytes.toString('utf8'));
       if (isObj(parsed) && parsed.type === 'ai-title' && typeof parsed.aiTitle === 'string') {
         const cleaned = cleanTitle(parsed.aiTitle);
         if (cleaned !== null) title = cleaned;

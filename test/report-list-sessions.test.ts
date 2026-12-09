@@ -371,6 +371,61 @@ describe('buildListSessions', () => {
     expect(res.totals.subagent_share).toBe(0.5);
   });
 
+  it('describes the whole session in a branch-filtered row, and only the branch in branch_cost_usd and totals', async () => {
+    const on = (branch: string, model: string, tool?: string): Step => ({
+      response: { model, branch, usage: { input: 1000, output: 0 }, tools: tool === undefined ? [] : [{ name: tool, input: 'same' }] },
+    });
+    const ledger = await load({
+      seed: 835,
+      sessions: [
+        {
+          id: 'wholes',
+          project: 'whole',
+          main: [
+            on('feat-x', 'claude-opus-5-5'),
+            // On another branch: an unpriced model and a loop of three identical calls.
+            on('main', 'claude-mystery-9'),
+            on('main', 'claude-opus-5-5', 'Read'),
+            on('main', 'claude-opus-5-5', 'Read'),
+            on('main', 'claude-opus-5-5', 'Read'),
+          ],
+          costState: { totalCostUSD: 0.016 },
+        },
+      ],
+    });
+    // Opus input costs 4 USD per million in the eval table: 0.004 per priced response.
+    const res = ok(ledger, { branch: 'feat-x' });
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0]).toMatchObject({
+      session_id: 'wholes',
+      branch_count: 2,
+      cost_usd: 0.016,
+      branch_cost_usd: 0.004,
+      cost_complete: false,
+      coverage_status: 'ok',
+      loop_findings: 1,
+    });
+    // The totals count the filtered branch only, where every response is priced.
+    expect(res.totals).toMatchObject({ sessions: 1, cost_usd: 0.004, cost_complete: true, unpriced_models: [] });
+  });
+
+  it('counts loop findings of subagents in a row', async () => {
+    const repeat: Step = { response: { model: 'claude-opus-5-5', usage: { input: 10, output: 0 }, tools: [{ name: 'Read', input: 'same' }] } };
+    const ledger = await load({
+      seed: 836,
+      sessions: [{ id: 'subloop', project: 'p', main: [resp(10)], subagents: [{ id: 'l1', agentType: 'Explore', model: 'claude-opus-5-5', steps: [repeat, repeat, repeat] }] }],
+    });
+    expect(ok(ledger).rows[0]).toMatchObject({ subagents: 1, loop_findings: 1 });
+  });
+
+  it('sums the turn durations of the main transcript into active minutes', async () => {
+    const ledger = await load({
+      seed: 837,
+      sessions: [{ id: 'active', project: 'p', main: [resp(10), { turnDuration: 90_000 }, resp(10), { turnDuration: 60_000 }] }],
+    });
+    expect(ok(ledger).rows[0]?.active_minutes).toBe(2.5);
+  });
+
   it('outputs validate against the schema', async () => {
     const ledger = await load(branchesFixture);
     const base = ok(ledger, { branch: 'feat-x' });

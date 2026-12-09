@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { PATH_VARIABLES } from '../src/config.js';
 import { TOOL_NAMES } from '../src/tools/register.js';
 import { VERSION } from '../src/version.js';
 
@@ -57,7 +58,7 @@ const SCANNED = [
 
 /** Whole step lines, so a commented-out step does not count. */
 const CI_STEPS = [
-  /^ +- run: npm ci$/m,
+  /^ +- run: npm ci --ignore-scripts$/m,
   /^ +- run: npm run typecheck$/m,
   /^ +- run: npm run lint$/m,
   /^ +- run: npm test$/m,
@@ -68,10 +69,10 @@ const CI_STEPS = [
 /** True when `name` appears as a whole word, so a prefix of a longer documented name does not count. */
 const mentions = (text: string, name: string): boolean => new RegExp(`\\b${name}\\b`).test(text);
 
-/** Every `env.NAME` that src/config.ts reads, sorted and without duplicates. */
+/** Every `env.NAME` that src/config.ts reads plus its path variables, sorted and without duplicates. */
 function configEnvVars(): string[] {
   const names = [...read('src/config.ts').matchAll(/env\.([A-Z_]+)/g)].map((m) => m[1] ?? '');
-  return [...new Set(names)].sort();
+  return [...new Set([...names, ...PATH_VARIABLES])].sort();
 }
 
 function filesUnder(path: string): string[] {
@@ -146,6 +147,12 @@ describe('plugin packaging', () => {
     expect(license).toContain('Copyright (c) 2026 Bartłomiej Prokopczuk');
   });
 
+  it('README points at the third-party notices shipped in dist', () => {
+    expect(read('README.md')).toContain('`dist/THIRD_PARTY_NOTICES.txt`');
+    expect(existsSync(join(ROOT, 'dist/THIRD_PARTY_NOTICES.txt'))).toBe(true);
+    expect(read('.gitattributes').split('\n')).toContain('dist/** -text');
+  });
+
   it('CI runs every check on Node 22 and 24', () => {
     const ci = read('.github/workflows/ci.yml');
     // Whole blocks: blank and comment lines do not end a YAML block, so each match runs to the next top-level key.
@@ -155,8 +162,20 @@ describe('plugin packaging', () => {
     expect(ci).toMatch(/^permissions:\n {2}contents: read\n(?:[ \t]*(?:#.*)?\n)+(?=[a-z])/m);
     expect(ci).not.toMatch(/^ +permissions:/m);
     expect(ci).toMatch(/^ +node: \[22, 24\]$/m);
+    expect(ci).toMatch(/^ {6}fail-fast: false$/m);
+    // Actions are pinned to a full commit sha; the comment names the release.
+    expect(ci).toMatch(/^ +- uses: actions\/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7\.0\.1$/m);
+    expect(ci).toMatch(/^ +- uses: actions\/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7\.2\.0$/m);
+    for (const use of ci.matchAll(/^ +- uses: (\S+)/gm)) expect(use[1]).toMatch(/@[0-9a-f]{40}$/);
+    expect(ci).not.toMatch(/^ +- run: npm ci$/m);
     expect(ci).toMatch(/^ +node-version: \$\{\{ matrix\.node \}\}$/m);
     for (const step of CI_STEPS) expect(ci).toMatch(step);
+  });
+
+  it('Dependabot keeps the pinned workflow actions up to date, monthly', () => {
+    expect(read('.github/dependabot.yml')).toBe(
+      ['version: 2', 'updates:', '  - package-ecosystem: github-actions', '    directory: "/"', '    schedule:', '      interval: monthly', ''].join('\n'),
+    );
   });
 
   it('project text files contain no em dash', () => {

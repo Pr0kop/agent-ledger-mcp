@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compareFixture, loopsFixture, subagentsFixture } from '../eval/fixtures.js';
 import type { FixtureSpec, SessionSpec, Step, ToolSpec } from '../eval/generator.js';
 import { startHarness, type Harness } from '../eval/harness.js';
+import { CACHE_FILE } from '../src/cache.js';
 import { COST_BASIS } from '../src/cost.js';
+import { createFingerprinter } from '../src/fingerprint.js';
 import { createMemoryLogger } from '../src/log.js';
 import type { TranscriptAdapter } from '../src/parser/adapter.js';
 import { claudeCodeAdapter } from '../src/parser/claude-code.js';
@@ -17,6 +19,7 @@ import { ListSessionsSchema, type ListSessionsResult } from '../src/report/list-
 import { SessionCostSchema, type SessionCostResult } from '../src/report/session-cost.js';
 import { guardHandler, TOOL_NAMES } from '../src/tools/register.js';
 import { E_CURSOR, E_INTERNAL, fail, MAX_RESULT_BYTES, ok } from '../src/tools/result.js';
+import { STALE_ENV_WARNING } from '../src/resolve.js';
 
 const LOG_LINE = /^agent-ledger [a-z_]+(?: \{(?:"[a-z_]+":(?:-?\d+(?:\.\d+)?|true|false))(?:,"[a-z_]+":(?:-?\d+(?:\.\d+)?|true|false))*\})?$/;
 const ANNOTATIONS = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
@@ -176,6 +179,40 @@ describe('tool registration', () => {
 });
 
 describe('size cap and pagination', () => {
+  it('session_cost and compare_sessions shorten a result over the size cap and say so', async () => {
+    const long = (prefix: string, length: number): string => `${prefix}${'x'.repeat(length - prefix.length)}`;
+    const h = await start({
+      seed: 1109,
+      sessions: [
+        {
+          id: long('bigsess', 128),
+          main: [opus(Array.from({ length: 10 }, (_, k) => ({ name: long(`tool${k}`, 128) })))],
+          subagents: Array.from({ length: 25 }, (_, i) => ({
+            id: long(`sub${String(i).padStart(2, '0')}`, 122),
+            agentType: 'a'.repeat(64),
+            model: 'claude-opus-4-8',
+            steps: [opus()],
+          })),
+        },
+        // Each with its own unknown model, so unpriced_models grows with the sessions compared.
+        ...Array.from({ length: 40 }, (_, i) => ({
+          id: long(`cmp${String(i).padStart(3, '0')}`, 128),
+          main: [{ response: { model: long(`claude-unknown-${i}-`, 50), usage: { input: 10, output: 1 } } }],
+        })),
+      ],
+    });
+    const cost = await okCall<SessionCostResult>(h, 'session_cost', { session_id: 'bigsess' });
+    expect(cost.warnings).toEqual([W.shortened.session_cost(true, false)]);
+    expect(cost.subagents.length).toBeLessThan(20);
+    expect(cost.subagents_other?.count).toBe(25 - cost.subagents.length);
+
+    const ids = (from: number) => Array.from({ length: 20 }, (_, i) => `cmp${String(from + i).padStart(3, '0')}`);
+    const cmp = await okCall<CompareResult>(h, 'compare_sessions', { a_session_ids: ids(0), b_session_ids: ids(20) });
+    expect(cmp.warnings).toEqual([W.shortened.compare_sessions(true, true)]);
+    expect([cmp.a.sessions, cmp.b.sessions]).toEqual([20, 20]);
+    expect(cmp.a.session_ids.length).toBeLessThan(20);
+  });
+
   it('list_sessions in mode full with multibyte titles cuts them to 80 characters and stays within the size cap', async () => {
     const readTitle = vi.fn((path: string) => claudeCodeAdapter.readTitle(path));
     const adapter: TranscriptAdapter = { ...claudeCodeAdapter, readTitle };
@@ -246,14 +283,19 @@ describe('size cap and pagination', () => {
     for (const limit of [101, 0, 2.5, '20']) {
       expect(await errCall(h, 'list_sessions', { limit })).toContain('limit must be an integer from 1 to 100');
     }
-    expect(await errCall(h, 'detect_loops', { session_id: 'sess01', min_repeats: 51 })).toContain('min_repeats');
-    expect(await errCall(h, 'detect_loops', { session_id: 'sess01', window: 201 })).toContain('window');
+    // The sentences come from the input schemas; the SDK adds its own prefix and the field path.
+    expect(await errCall(h, 'detect_loops', { session_id: 'sess01', min_repeats: 51 })).toContain(
+      'Invalid arguments for tool detect_loops: min_repeats must be an integer from 2 to 50',
+    );
+    expect(await errCall(h, 'detect_loops', { session_id: 'sess01', window: 201 })).toContain(
+      'Invalid arguments for tool detect_loops: window must be an integer from 2 to 200',
+    );
     const ids = Array.from({ length: 21 }, (_, i) => `sess${String(i).padStart(2, '0')}`);
     expect(await errCall(h, 'compare_sessions', { a_session_ids: ids, b_session_ids: ['sess04'] })).toContain(
-      'a_session_ids',
+      'Invalid arguments for tool compare_sessions: a_session_ids must be a list of 1 to 20 session ids',
     );
     expect(await errCall(h, 'compare_sessions', { a_session_ids: ['sess01'], b_session_ids: [] })).toContain(
-      'b_session_ids',
+      'Invalid arguments for tool compare_sessions: b_session_ids must be a list of 1 to 20 session ids',
     );
     await okCall(h, 'list_sessions', { limit: 100 });
     await okCall(h, 'list_sessions', { limit: 1 });
@@ -389,11 +431,20 @@ describe('session ids', () => {
     const loops = await okCall<DetectLoopsResult>(byEnv, 'detect_loops', { session_id: 'current' });
     expect(loops.resolved).toEqual(viaEnv);
     const cmp = await okCall<CompareResult>(byEnv, 'compare_sessions', {
-      a_session_ids: ['current'],
+      a_session_ids: ['current', 'current'],
       b_session_ids: ['sess03'],
     });
     expect(cmp.a.session_ids).toEqual(['sess02']);
     expect(cmp.resolved).toEqual([viaEnv]);
+    // sess03 and sess04 of the same project were written later, so the warning is added.
+    expect(cost.warnings).toContain(STALE_ENV_WARNING);
+    expect(loops.warnings).toContain(STALE_ENV_WARNING);
+    expect(cmp.warnings.filter((w) => w === STALE_ENV_WARNING)).toHaveLength(1);
+    const newest = await start(compareFixture, { sessionIdEnv: 'sess04' });
+    const fresh = await okCall<SessionCostResult>(newest, 'session_cost', { session_id: 'current' });
+    expect(fresh.warnings).not.toContain(STALE_ENV_WARNING);
+    const explicit = await okCall<SessionCostResult>(byEnv, 'session_cost', { session_id: 'sess02' });
+    expect(explicit.warnings).not.toContain(STALE_ENV_WARNING);
 
     const cwd = byEnv.fixture.sessions[0]?.cwd ?? '';
     expect(cwd).not.toBe('');
@@ -404,6 +455,13 @@ describe('session ids', () => {
 
     const neither = await start(compareFixture);
     expect(await errCall(neither, 'session_cost', { session_id: 'current' })).toBe(NO_CURRENT);
+  });
+
+  it('logs the count of relative path variables it ignored', async () => {
+    const h = await start(compareFixture, { configPatch: { relativePathsIgnored: 2 } });
+    expect(h.logs).toContain('agent-ledger relative_path_ignored {"count":2}');
+    const quiet = await start(compareFixture);
+    expect(quiet.logs.filter((l) => l.includes('relative_path_ignored'))).toEqual([]);
   });
 
   it('rejects a session on both compare sides and a window below min_repeats', async () => {
@@ -439,6 +497,28 @@ describe('session ids', () => {
 });
 
 describe('failures and logs', () => {
+  // Root ignores file modes, so the dir would not be read-only for it.
+  it.skipIf(process.getuid?.() === 0)('starts with a config dir it cannot write that holds a valid salt, and uses that salt', async () => {
+    const dir = join(tempDir(), 'ro-config');
+    mkdirSync(dir);
+    const salt = Buffer.alloc(32, 0xcd);
+    writeFileSync(join(dir, 'salt'), `${salt.toString('hex')}\n`, { mode: 0o600 });
+    chmodSync(dir, 0o500);
+    try {
+      const h = await start(compareFixture, { configPatch: { configDir: dir } });
+      const res = await okCall<ListSessionsResult>(h, 'list_sessions', {});
+      expect(res.totals.sessions).toBe(h.fixture.sessions.length);
+      const cache = JSON.parse(readFileSync(join(h.dirs.cacheDir, CACHE_FILE), 'utf8')) as { salt_id: string };
+      expect(cache.salt_id).toBe(createFingerprinter(salt).saltId);
+      expect(h.logs).not.toContain('agent-ledger salt_replaced');
+      // Nothing was written to the dir and its mode was not changed.
+      expect(statSync(dir).mode & 0o777).toBe(0o500);
+      expect(readdirSync(dir)).toEqual(['salt']);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
   it('fresh install returns empty rows, zero totals and a warning', async () => {
     const empty = tempDir();
     const h = await start({ seed: 1107, sessions: [] }, { configPatch: { claudeDir: empty } });

@@ -27,17 +27,17 @@ export function labelMatches(filter: string, v: string | null, kind: Kind, mode:
 }
 
 /**
- * Reads a transcript's title at most once per path and mtime. A failed read gives null and is
- * not remembered; the error (it may carry a path) is dropped without being logged.
+ * Reads a transcript's title at most once per path and mtime, keeping one entry per path. A failed
+ * read gives null and is not remembered; the error (it may carry a path) is dropped unlogged.
  */
 export function createTitleReader(adapter: TranscriptAdapter): (t: Transcript) => Promise<string | null> {
-  const memo = new Map<string, string | null>();
+  const memo = new Map<string, { mtimeMs: number; title: string | null }>();
   return async (t) => {
-    const key = `${t.path}\u0000${t.mtimeMs}`;
-    if (memo.has(key)) return memo.get(key) ?? null;
+    const hit = memo.get(t.path);
+    if (hit !== undefined && hit.mtimeMs === t.mtimeMs) return hit.title;
     try {
       const title = await adapter.readTitle(t.path);
-      memo.set(key, title);
+      memo.set(t.path, { mtimeMs: t.mtimeMs, title });
       return title;
     } catch {
       return null;

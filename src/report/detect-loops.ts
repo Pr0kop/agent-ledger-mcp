@@ -1,10 +1,9 @@
 import { z } from 'zod';
-import { COST_BASIS, usd } from '../cost.js';
-import { transcriptsOf, type Session } from '../ledger.js';
+import { COST_BASIS, sumResponses, usd } from '../cost.js';
+import { allResponses, transcriptsOf, type Session } from '../ledger.js';
 import { sessionFindings } from '../loops.js';
-import type { PricingTable } from '../pricing.js';
 import type { Resolved } from '../resolve.js';
-import { CostBasisSchema, dataWarnings, ResolvedSchema } from './common.js';
+import { CostBasisSchema, costWarnings, dataWarnings, ResolvedSchema, type ReportContext } from './common.js';
 
 export const DetectLoopsSchema = z
   .object({
@@ -47,14 +46,16 @@ export type DetectLoopsResult = z.infer<typeof DetectLoopsSchema>;
 export function buildDetectLoops(
   s: Session,
   p: { minRepeats: number; window: number; includeSubagents: boolean },
-  table: PricingTable,
+  ctx: ReportContext,
   resolved: Resolved | null,
 ): DetectLoopsResult {
-  const found = sessionFindings(s, p, table);
+  const found = sessionFindings(s, p, ctx.pricing);
   const ts = transcriptsOf(s, p.includeSubagents);
   const callsAnalysed = ts.reduce((n, t) => n + t.owned.reduce((m, r) => m + r.toolCalls.length, 0), 0);
-  // Cost is incomplete when a call inside a finding is unpriced or has no usage (no key then).
+  // Cost is incomplete when a repeated call is unpriced, has no usage (no key then), has unpriced
+  // web search or a usage gap. The warnings cover every response of the analysed transcripts.
   const complete = found.every((f) => f.wastedComplete);
+  const totals = sumResponses(allResponses(s, p.includeSubagents), ctx.pricing);
   return {
     session_id: s.id,
     resolved,
@@ -77,6 +78,6 @@ export function buildDetectLoops(
     next_cursor: null,
     truncated_by_size: false,
     cost_basis: COST_BASIS,
-    warnings: dataWarnings(ts),
+    warnings: [...dataWarnings(ts), ...costWarnings(totals, ctx.pricing, ctx.overrideInvalid)],
   };
 }

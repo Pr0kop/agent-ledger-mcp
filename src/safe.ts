@@ -5,6 +5,8 @@
 export const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 /** Model ids (`<synthetic>` and `claude-sonnet-5-5 (fast)` pass). */
 export const SAFE_MODEL = /^[A-Za-z0-9_.:()<> -]{1,60}$/;
+/** Tool names. */
+export const SAFE_TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
 /** Subagent types from meta files. */
 export const SAFE_AGENT_TYPE = /^[A-Za-z0-9_.:-]{1,64}$/;
 /** Stored in place of a string that fails its pattern. */

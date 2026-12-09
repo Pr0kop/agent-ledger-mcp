@@ -7,7 +7,7 @@ import { createFingerprinter } from '../src/fingerprint.js';
 import { createMemoryStore, loadLedger, type Ledger } from '../src/ledger.js';
 import { createMemoryLogger } from '../src/log.js';
 import { claudeCodeAdapter } from '../src/parser/claude-code.js';
-import { encodeProjectDir, MIN_PREFIX, resolveSession, type Resolution } from '../src/resolve.js';
+import { encodeProjectDir, MIN_PREFIX, resolveSession, STALE_ENV_WARNING, type Resolution } from '../src/resolve.js';
 
 const fp = createFingerprinter(Buffer.alloc(32, 1));
 const roots: string[] = [];
@@ -57,7 +57,7 @@ describe('resolveSession', () => {
     const { ledger } = await basic();
     expect(MIN_PREFIX).toBe(6);
     const exact = resolveSession(ledger, ID_1, noCtx);
-    expect(exact).toEqual({ ok: true, session: ledger.byId.get(ID_1), resolved: null });
+    expect(exact).toEqual({ ok: true, session: ledger.byId.get(ID_1), resolved: null, warnings: [] });
     expect(okId(resolveSession(ledger, '123456', noCtx))).toBe(ID_3);
     expect(okId(resolveSession(ledger, 'ABCDEF02', noCtx))).toBe(ID_2);
   });
@@ -99,10 +99,12 @@ describe('resolveSession', () => {
   it('resolves current from CLAUDE_CODE_SESSION_ID with method env', async () => {
     const { ledger } = await basic();
     const r = resolveSession(ledger, 'current', { sessionIdEnv: ID_2, cwd: '/nowhere/at/all' });
+    // The three sessions share one project and ID_3 was written last.
     expect(r).toEqual({
       ok: true,
       session: ledger.byId.get(ID_2),
       resolved: { input: 'current', session_id: ID_2, method: 'env' },
+      warnings: [STALE_ENV_WARNING],
     });
     expect(resolveSession(ledger, 'Current', { sessionIdEnv: ID_3, cwd: '/nowhere/at/all' })).toMatchObject({
       ok: true,
@@ -123,8 +125,55 @@ describe('resolveSession', () => {
       ok: true,
       session: ledger.byId.get(ID_2),
       resolved: { input: 'current', session_id: ID_2, method: 'latest_in_project' },
+      warnings: [],
     });
     expect(okId(resolveSession(ledger, 'current', { sessionIdEnv: null, cwd: cwds.get(ID_3)! }))).toBe(ID_3);
+  });
+
+  it('warns when the env session has a newer session in the same project', async () => {
+    const { ledger } = await build([
+      { id: ID_1, project: 'alpha', mtime: '2026-11-10T10:00:00.000Z' },
+      { id: ID_2, project: 'alpha', mtime: '2026-11-10T12:00:00.000Z' },
+      { id: ID_3, project: 'beta', mtime: '2026-11-10T13:00:00.000Z' },
+    ]);
+    const stale = resolveSession(ledger, 'current', { sessionIdEnv: ID_1, cwd: '/nowhere/at/all' });
+    expect(stale).toMatchObject({ ok: true, resolved: { session_id: ID_1, method: 'env' }, warnings: [STALE_ENV_WARNING] });
+    expect(STALE_ENV_WARNING).toBe(
+      '"current" is the session the server started with, and another session in this project has later activity: pass an explicit session id if you mean a different one',
+    );
+    // The newest of its project, and a session alone in its project (a newer one elsewhere does not count).
+    expect(resolveSession(ledger, 'current', { sessionIdEnv: ID_2, cwd: '/nowhere/at/all' })).toMatchObject({ warnings: [] });
+    expect(resolveSession(ledger, 'current', { sessionIdEnv: ID_3, cwd: '/nowhere/at/all' })).toMatchObject({ warnings: [] });
+  });
+
+  it('resolves a whole id shorter than the prefix minimum and an id that differs from another only in case', async () => {
+    const { ledger } = await build([{ id: 'abc' }, { id: 'AbCdEf-1' }, { id: 'abcdef-1' }, { id: 'xYz9' }]);
+    expect(okId(resolveSession(ledger, 'abc', noCtx))).toBe('abc');
+    expect(okId(resolveSession(ledger, 'AbCdEf-1', noCtx))).toBe('AbCdEf-1');
+    expect(okId(resolveSession(ledger, 'abcdef-1', noCtx))).toBe('abcdef-1');
+    expect(okId(resolveSession(ledger, 'XYZ9', noCtx))).toBe('xYz9');
+    expect(resolveSession(ledger, 'ABCDEF-1', noCtx)).toEqual({
+      ok: false,
+      error: 'Session id "abcdef-1" matches 2 sessions that differ only in case (AbCdEf-1, abcdef-1): pass the id with its exact case.',
+    });
+    expect(resolveSession(ledger, 'ab', noCtx)).toMatchObject({ ok: false, error: expect.stringContaining('is too short') as unknown });
+  });
+
+  it('checks the prefix length after removing control characters', async () => {
+    const { ledger } = await basic();
+    expect(resolveSession(ledger, 'abc\u0000\u0001\u0002', noCtx)).toEqual({
+      ok: false,
+      error: 'Session id "abc" is too short: use at least 6 characters of the id, or "current".',
+    });
+  });
+
+  it('breaks a modification time tie in the cwd project by the smaller session id', async () => {
+    const same = '2026-11-10T12:00:00.000Z';
+    const { ledger, cwds } = await build([
+      { id: ID_2, project: 'alpha', mtime: same },
+      { id: ID_1, project: 'alpha', mtime: same },
+    ]);
+    expect(okId(resolveSession(ledger, 'current', { sessionIdEnv: null, cwd: cwds.get(ID_1)! }))).toBe(ID_1);
   });
 
   it('explains when current cannot be resolved', async () => {

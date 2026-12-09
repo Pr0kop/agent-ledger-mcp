@@ -199,11 +199,6 @@ class TranscriptFile {
     if (typeof rec.timestamp === 'string') this.lastTs = rec.timestamp;
   }
 
-  /** Builds an envelope record without chaining it (used for the truncated line). */
-  discard(rec: Rec): string {
-    return JSON.stringify(rec);
-  }
-
   content(head: Rec[]): string {
     const all = [...head.map((r) => JSON.stringify(r)), ...this.lines];
     const body = all.map((l) => `${l}\n`).join('');
@@ -211,22 +206,30 @@ class TranscriptFile {
   }
 }
 
+/** The usage shape Claude Code writes: one `message` iteration equal to the top level, geo `global`. */
 function usageRecord(u: UsageSpec, speed: string): Rec {
   const w5 = u.cache_write_5m ?? 0;
   const w1 = u.cache_write_1h ?? 0;
-  return {
+  const tokens = {
     input_tokens: u.input,
     output_tokens: u.output,
     cache_read_input_tokens: u.cache_read ?? 0,
     cache_creation_input_tokens: w5 + w1,
     cache_creation: { ephemeral_5m_input_tokens: w5, ephemeral_1h_input_tokens: w1 },
+  };
+  return {
+    ...tokens,
     speed,
     service_tier: 'standard',
     server_tool_use: { web_search_requests: u.web_search ?? 0, web_fetch_requests: 0 },
+    iterations: [{ type: 'message', ...tokens }],
+    inference_geo: 'global',
   };
 }
 
 function renderSteps(ctx: Ctx, s: SessionCtx, file: TranscriptFile, steps: Step[], start: string, afterFirst?: () => void): void {
+  const cut = steps.findIndex((step) => 'truncated' in step);
+  if (cut !== -1 && cut !== steps.length - 1) throw new Error('a truncated step must be the last step of its transcript');
   let clock = start;
   steps.forEach((step, index) => {
     if ('human' in step) {
@@ -261,9 +264,16 @@ function renderSteps(ctx: Ctx, s: SessionCtx, file: TranscriptFile, steps: Step[
     } else if ('malformed' in step) {
       file.lines.push(`{"type": not json ${ctx.canary('text')}`);
     } else if ('truncated' in step) {
-      // The message comes first so the planted canary survives the cut.
-      const rec: Rec = { message: { role: 'user', content: `Cut ${ctx.canary('text')}` }, ...file.envelope('user', clock) };
-      const full = file.discard(rec);
+      // The message comes first so the planted canary survives the cut. No envelope fields: a
+      // cwd or branch canary planted here could be cut off and then never appear in the file.
+      const rec: Rec = {
+        message: { role: 'user', content: `Cut ${ctx.canary('text')}` },
+        type: 'user',
+        uuid: ctx.rng.uuid(),
+        sessionId: s.id,
+        timestamp: clock,
+      };
+      const full = JSON.stringify(rec);
       file.tail = full.slice(0, Math.floor(full.length * 0.6));
     }
     if (index === 0 && afterFirst) afterFirst();
@@ -280,6 +290,9 @@ function renderResponse(ctx: Ctx, s: SessionCtx, file: TranscriptFile, r: Respon
   const messageId = r.id ?? `msg_${rng.alnum(24)}`;
   const usage = r.usage === null ? undefined : usageRecord(r.usage ?? { input: 10, output: 10 }, r.speed ?? 'standard');
   const blocks: Rec[] = [];
+  if (r.text === false && !r.thinking && tools.length === 0) {
+    throw new Error('a response needs text, thinking or a tool call: text: false leaves it empty');
+  }
   if (r.thinking) blocks.push({ type: 'thinking', thinking: `Thinking ${ctx.canary('thinking')}` });
   if (r.text ?? tools.length === 0) blocks.push({ type: 'text', text: `Text ${ctx.canary('text')}` });
   const calls: { id: string; tool: ToolSpec }[] = [];
@@ -385,12 +398,13 @@ export async function writeFixture(root: string, spec: FixtureSpec): Promise<Fix
     const main = new TranscriptFile(ctx, s, false, start);
     let titleDone = false;
     const writeTitle = (): void => {
-      if (titleDone || !sess.title) return;
+      if (titleDone || sess.title === undefined || sess.title === false) return;
       titleDone = true;
       let title: string;
       if (typeof sess.title === 'string') {
         title = sess.title;
-        canaries.push({ kind: 'title', value: title });
+        // An empty title is written but cannot serve as a canary: every text contains it.
+        if (title !== '') canaries.push({ kind: 'title', value: title });
       } else title = make('title');
       const rec = main.envelope('ai-title', main.lastTs);
       rec.aiTitle = title;

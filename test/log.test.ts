@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createMemoryLogger, createStderrLogger, type LogFields } from '../src/log.js';
+import { createMemoryLogger, createStderrLogger, isFsError, type LogFields } from '../src/log.js';
 
 describe('logger', () => {
   it('writes the event name and numeric fields only', () => {
@@ -50,5 +50,29 @@ describe('logger', () => {
     const out: string[] = [];
     createStderrLogger((line) => out.push(line)).event('cache_reset', { entries: 2 });
     expect(out).toEqual(['agent-ledger cache_reset {"entries":2}\n']);
+  });
+
+  it('the stderr logger survives a writer that throws, such as a closed stderr', () => {
+    let calls = 0;
+    const logger = createStderrLogger(() => {
+      calls++;
+      throw Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    });
+    expect(() => logger.event('server_started')).not.toThrow();
+    expect(() => logger.event('cache_reset')).not.toThrow();
+    expect(calls).toBe(2);
+  });
+});
+
+describe('isFsError', () => {
+  it('is true for errno codes and false for Node ERR_ codes, other codes and non-errors', () => {
+    for (const code of ['ENOENT', 'EACCES', 'EPIPE', 'EMFILE', 'E2BIG']) expect(isFsError(Object.assign(new Error('x'), { code }))).toBe(true);
+    for (const code of ['ERR_INVALID_ARG_TYPE', 'ERR_STREAM_DESTROYED', 'enoent', '', 'E']) {
+      expect(isFsError(Object.assign(new Error('x'), { code }))).toBe(false);
+    }
+    expect(isFsError(Object.assign(new Error('x'), { code: 7 }))).toBe(false);
+    expect(isFsError(new Error('ENOENT: no code field'))).toBe(false);
+    expect(isFsError('ENOENT')).toBe(false);
+    expect(isFsError(null)).toBe(false);
   });
 });

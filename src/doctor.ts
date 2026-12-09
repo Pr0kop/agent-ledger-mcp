@@ -4,12 +4,20 @@ import { loadConfig } from './config.js';
 import { ratio, reconcile, sumResponses } from './cost.js';
 import { createFingerprinter, loadOrCreateSalt } from './fingerprint.js';
 import { allResponses, loadLedger, type Ledger } from './ledger.js';
-import { createStderrLogger } from './log.js';
+import { createStderrLogger, isFsError } from './log.js';
 import { claudeCodeAdapter } from './parser/claude-code.js';
-import { loadPricing, lookupModel, parsePricing, priceResponse, type ModelPricing, type PricingTable } from './pricing.js';
-import { isFsError } from './tools/register.js';
-import type { ModelUsageEntry, ResponseEvent } from './types.js';
+import {
+  loadPricing,
+  lookupModel,
+  parsePricing,
+  priceResponse,
+  tierSurchargeNano,
+  type ModelPricing,
+  type PricingTable,
+} from './pricing.js';
+import { USAGE_GAPS, type ModelUsageEntry, type ResponseEvent, type UsageGap } from './types.js';
 import { VERSION } from './version.js';
+import { byString } from './order.js';
 
 export const KNOWN_RECORD_TYPES: readonly string[] = [
   'assistant',
@@ -21,6 +29,7 @@ export const KNOWN_RECORD_TYPES: readonly string[] = [
   'api-request',
   'api-request-blob',
   'api-request-shape',
+  'api-request-route',
   'mode',
   'permission-mode',
   'last-prompt',
@@ -60,6 +69,9 @@ export interface DoctorReport {
   missing_fields: Record<string, number>;
   unknown_usage_keys: Record<string, number>;
   usage_mismatch_lines: number;
+  iteration_types: Record<string, number>;
+  /** Per model, the responses with each usage gap (only gaps that occur). */
+  usage_incomplete: Record<string, Partial<Record<UsageGap, number>>>;
   reconciliation: {
     sessions: number;
     with_cost_state: number;
@@ -86,8 +98,7 @@ type Counts = Map<string, number>;
 const bump = (m: Counts, key: string, by = 1): void => {
   m.set(key, (m.get(key) ?? 0) + by);
 };
-const sortedRecord = (m: Counts): Record<string, number> =>
-  Object.fromEntries([...m].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+const sortedRecord = (m: Counts): Record<string, number> => Object.fromEntries([...m].sort(([a], [b]) => byString(a, b)));
 const mergeInto = (m: Counts, from: Record<string, number>): void => {
   for (const [key, n] of Object.entries(from)) bump(m, key, n);
 };
@@ -110,13 +121,31 @@ interface ModelAcc {
   cacheRead: number;
   write5m: number;
   write1h: number;
+  webSearch: number;
   costUSD: number;
+}
+
+/** Transcript responses per model (date suffix removed) that cost-state may price differently. */
+interface Special {
+  speed: number; // speed other than standard
+  geo: number; // inference geo other than global
+}
+const baseModel = (model: string): string => model.replace(/-\d{8}$/, '');
+
+/**
+ * Transcript responses of a model (date suffix removed) priced above a tier threshold, counted only
+ * in sessions whose cost-state names that model, with the sum of what their tier adds to base prices.
+ */
+interface TierAcc {
+  responses: number;
+  surchargeNano: number;
 }
 
 function addUsage(into: ModelAcc, from: ModelUsageEntry): void {
   into.input += from.inputTokens;
   into.output += from.outputTokens;
   into.cacheRead += from.cacheReadInputTokens;
+  into.webSearch += from.webSearchRequests;
   into.costUSD += from.costUSD;
   // Per entry: a split (either part present) wins, otherwise all cache creation counts as 5 minute writes.
   if (from.cacheCreationEphemeral5mInputTokens !== null || from.cacheCreationEphemeral1hInputTokens !== null) {
@@ -127,7 +156,27 @@ function addUsage(into: ModelAcc, from: ModelUsageEntry): void {
   }
 }
 
-function priceCheck(model: string, acc: ModelAcc, table: PricingTable): DoctorReport['price_check'][number] {
+function priceCheck(
+  model: string,
+  acc: ModelAcc,
+  table: PricingTable,
+  special: Special | undefined,
+  tier: TierAcc | undefined,
+): DoctorReport['price_check'][number] {
+  const check = priceCheckBase(model, acc, table, tier);
+  // Claude Code's cost per model may include premiums the check prices at standard rates.
+  const notes = check.note === null ? [] : [check.note];
+  if (special !== undefined && special.speed > 0) notes.push(`transcripts show ${special.speed} non-standard speed responses`);
+  if (special !== undefined && special.geo > 0) notes.push(`transcripts show ${special.geo} non-global geo responses`);
+  return { ...check, note: notes.length === 0 ? null : notes.join('; ') };
+}
+
+function priceCheckBase(
+  model: string,
+  acc: ModelAcc,
+  table: PricingTable,
+  tier: TierAcc | undefined,
+): DoctorReport['price_check'][number] {
   const entry = lookupModel(table, model);
   const base = { model, known: entry !== null, verified: entry === null ? null : entry.verified, sessions: acc.sessions };
   if (entry === null) return { ...base, ratio: null, note: 'unknown model' };
@@ -148,20 +197,28 @@ function priceCheck(model: string, acc: ModelAcc, table: PricingTable): DoctorRe
       cache_write_1h: acc.write1h,
     },
     speed: 'standard',
-    webSearchRequests: 0,
+    webSearchRequests: acc.webSearch,
     gitBranch: null,
     isSidechain: false,
     toolCalls: [],
+    usageGaps: [],
   };
   const cost = priceResponse(event, flatTable);
   if (cost.nano === null) {
     return { ...base, ratio: null, note: `missing price for ${cost.unpricedCategory ?? 'unknown'}` };
   }
+  if (cost.unpricedWebSearch > 0) return { ...base, ratio: null, note: 'missing price for web search' };
   if (!(acc.costUSD > 0)) return { ...base, ratio: null, note: 'no reported cost' };
+  const reportedNano = acc.costUSD * 1e9;
+  if (entry.tiers === undefined || entry.tiers.length === 0) return { ...base, ratio: ratio(cost.nano / reportedNano), note: null };
+  // The aggregates cannot say which responses crossed a threshold; the transcripts can, so the
+  // second ratio adds the tier surcharge of those responses to the base-price estimate.
+  const above = tier?.responses ?? 0;
+  const withTiers = ratio((cost.nano + (tier?.surchargeNano ?? 0)) / reportedNano);
   return {
     ...base,
-    ratio: ratio(cost.nano / (acc.costUSD * 1e9)),
-    note: entry.tiers !== undefined && entry.tiers.length > 0 ? 'tiered: base prices used' : null,
+    ratio: ratio(cost.nano / reportedNano),
+    note: `tiered: base prices used; ${above} responses above a tier threshold; ratio with their tier surcharge ${withTiers}`,
   };
 }
 
@@ -170,8 +227,12 @@ export function buildDoctorReport(ledger: Ledger, table: PricingTable): DoctorRe
   const types: Counts = new Map();
   const missing: Counts = new Map();
   const usageKeys: Counts = new Map();
+  const iterationTypes: Counts = new Map();
   const unpriced: Counts = new Map();
   const models = new Map<string, ModelAcc>();
+  const gaps = new Map<string, Counts>();
+  const special = new Map<string, Special>();
+  const tiered = new Map<string, TierAcc>();
   let total = 0;
   let malformed = 0;
   let truncated = 0;
@@ -190,11 +251,24 @@ export function buildDoctorReport(ledger: Ledger, table: PricingTable): DoctorRe
       mergeInto(types, s.stats.recordTypes);
       mergeInto(missing, s.stats.missingFields);
       mergeInto(usageKeys, s.stats.unknownUsageKeys);
+      mergeInto(iterationTypes, s.stats.iterationTypes);
     }
     const responses = allResponses(session, true);
     for (const r of responses) {
       const key = priceResponse(r, table).unpricedKey;
       if (key !== null) bump(unpriced, key);
+      if (r.usageGaps.length > 0) {
+        const perModel = gaps.get(r.model) ?? new Map<string, number>();
+        for (const gap of r.usageGaps) bump(perModel, gap);
+        gaps.set(r.model, perModel);
+      }
+      const geo = r.usageGaps.includes('geo_non_global');
+      if (r.speed !== 'standard' || geo) {
+        const entry = special.get(baseModel(r.model)) ?? { speed: 0, geo: 0 };
+        if (r.speed !== 'standard') entry.speed += 1;
+        if (geo) entry.geo += 1;
+        special.set(baseModel(r.model), entry);
+      }
     }
     const cs = session.main.summary.costState;
     const result = reconcile(sumResponses(responses, table).nano, cs);
@@ -204,8 +278,22 @@ export function buildDoctorReport(ledger: Ledger, table: PricingTable): DoctorRe
       coverages.push(result.coverage);
     }
     if (cs !== null) {
+      const named = new Set(Object.keys(cs.modelUsage).map(baseModel));
+      for (const r of responses) {
+        // Tiers apply to standard speed only (fast has its own prices).
+        if (r.usage === null || r.speed !== 'standard' || !named.has(baseModel(r.model))) continue;
+        const entry = lookupModel(table, r.model);
+        const surcharge = entry === null ? null : tierSurchargeNano(entry, r.usage);
+        if (surcharge === null) continue;
+        const t = tiered.get(baseModel(r.model)) ?? { responses: 0, surchargeNano: 0 };
+        t.responses += 1;
+        t.surchargeNano += surcharge;
+        tiered.set(baseModel(r.model), t);
+      }
       for (const [model, usage] of Object.entries(cs.modelUsage)) {
-        const acc = models.get(model) ?? { sessions: 0, input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0, costUSD: 0 };
+        const acc = models.get(model) ?? {
+          sessions: 0, input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0, webSearch: 0, costUSD: 0,
+        };
         acc.sessions += 1;
         addUsage(acc, usage);
         models.set(model, acc);
@@ -232,6 +320,13 @@ export function buildDoctorReport(ledger: Ledger, table: PricingTable): DoctorRe
     missing_fields: sortedRecord(missing),
     unknown_usage_keys: sortedRecord(usageKeys),
     usage_mismatch_lines: mismatch,
+    iteration_types: sortedRecord(iterationTypes),
+    usage_incomplete: Object.fromEntries(
+      [...gaps.keys()].sort(byString).map((model) => {
+        const counts = gaps.get(model)!;
+        return [model, Object.fromEntries(USAGE_GAPS.filter((g) => counts.has(g)).map((g) => [g, counts.get(g)!]))];
+      }),
+    ),
     reconciliation: {
       sessions: ledger.sessions.length,
       ...rec,
@@ -240,8 +335,10 @@ export function buildDoctorReport(ledger: Ledger, table: PricingTable): DoctorRe
       coverage_max: coverages.length === 0 ? null : coverages[coverages.length - 1]!,
     },
     price_check: [...models.keys()]
-      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-      .map((model) => priceCheck(model, models.get(model)!, table)),
+      .sort(byString)
+      .map((model) =>
+        priceCheck(model, models.get(model)!, table, special.get(baseModel(model)), tiered.get(baseModel(model))),
+      ),
     unpriced_in_transcripts: sortedRecord(unpriced),
   };
 }
@@ -272,6 +369,10 @@ export function formatDoctor(r: DoctorReport): string {
   facts('missing_field', r.missing_fields);
   facts('unknown_usage_key', r.unknown_usage_keys);
   fact('usage_mismatch_lines', r.usage_mismatch_lines);
+  facts('iteration_type', r.iteration_types);
+  for (const [model, counts] of Object.entries(r.usage_incomplete)) {
+    for (const [gap, n] of Object.entries(counts)) lines.push(`usage_incomplete ${model} ${gap} ${n}`);
+  }
   fact('sessions', r.reconciliation.sessions);
   fact('with_cost_state', r.reconciliation.with_cost_state);
   fact('reconciliation_ok', r.reconciliation.ok);
@@ -299,11 +400,12 @@ export interface CliIo {
 
 const USAGE =
   'Usage: node dist/cli.js doctor [--json]\n' +
-  'Prints counts only (no paths, titles or transcript text); reads AGENT_LEDGER_CLAUDE_DIR (default ~/.claude).\n';
+  'Prints counts only (no paths, titles or transcript text); reads AGENT_LEDGER_CLAUDE_DIR, else CLAUDE_CONFIG_DIR, else ~/.claude.\n';
 
 async function runDoctor(io: CliIo): Promise<DoctorReport> {
   const config = loadConfig(io.env, io.cwd, io.homedir);
   const logger = createStderrLogger((line) => io.err(line));
+  if (config.relativePathsIgnored > 0) logger.event('relative_path_ignored', { count: config.relativePathsIgnored });
   const adapter = claudeCodeAdapter;
   const fp = createFingerprinter(await loadOrCreateSalt(config.configDir, logger));
   const pricing = await loadPricing(parsePricing(seedPricing), config.pricingOverridePath);

@@ -10,6 +10,7 @@ import {
   MAX_RESULT_BYTES,
   ok,
   queryKey,
+  shortenToFit,
 } from '../src/tools/result.js';
 
 const bytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
@@ -166,5 +167,37 @@ describe('cursors', () => {
     expect(queryKey({ a: 1, b: 'y' })).not.toBe(expected);
     expect(queryKey({ a: 1, b: 'x', since: '2026-12-01' })).not.toBe(expected);
     expect(queryKey({ a: 1 })).toMatch(/^[0-9a-f]{8}$/);
+  });
+});
+
+describe('shortenToFit', () => {
+  const sized = (n: number) => ({ pad: 'x'.repeat(n), warnings: [] as string[] });
+
+  it('returns the first build untouched when it fits', () => {
+    const cuts: number[] = [];
+    const r = shortenToFit((cut) => (cuts.push(cut), sized(100)), 5, () => 'shortened');
+    expect(r.warnings).toEqual([]);
+    expect(cuts).toEqual([0]);
+  });
+
+  it('cuts one more entry per try until the result, warning included, fits', () => {
+    const cuts: number[] = [];
+    const r = shortenToFit((cut) => (cuts.push(cut), sized(MAX_RESULT_BYTES + 1000 - cut * 300)), 10, (cut) => `shortened by ${cut}`);
+    expect(bytes(r)).toBeLessThanOrEqual(MAX_RESULT_BYTES);
+    const last = cuts[cuts.length - 1]!;
+    // The warning names the cut of the try that is returned.
+    expect(r.warnings).toEqual([`shortened by ${last}`]);
+    expect(cuts).toEqual(Array.from({ length: last + 1 }, (_, i) => i));
+    // The try before did not fit with the warning.
+    expect(bytes({ ...sized(MAX_RESULT_BYTES + 1000 - (last - 1) * 300), warnings: [`shortened by ${last - 1}`] })).toBeGreaterThan(
+      MAX_RESULT_BYTES,
+    );
+  });
+
+  it('keeps the most shortened try, with the warning, when nothing more can be cut', () => {
+    const cuts: number[] = [];
+    const r = shortenToFit((cut) => (cuts.push(cut), sized(MAX_RESULT_BYTES * 2)), 3, () => 'shortened');
+    expect(cuts).toEqual([0, 1, 2, 3]);
+    expect(r.warnings).toEqual(['shortened']);
   });
 });

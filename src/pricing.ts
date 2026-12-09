@@ -111,9 +111,8 @@ export interface ResponseCost {
 
 const CATEGORIES = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'] as const;
 
-function effectivePrices(model: ModelPricing, speed: string, usage: TokenCounts): PriceSet | null {
-  if (speed === 'fast') return model.fast ?? null;
-  if (speed !== 'standard') return null;
+/** The prompt tier whose threshold the usage's prompt tokens exceed (the highest such), or null for base prices. */
+function tierFor(model: ModelPricing, usage: TokenCounts): PriceTier | null {
   const prompt = usage.input + usage.cache_read + usage.cache_write_5m + usage.cache_write_1h;
   let chosen: PriceTier | null = null;
   for (const t of model.tiers ?? []) {
@@ -121,6 +120,31 @@ function effectivePrices(model: ModelPricing, speed: string, usage: TokenCounts)
       chosen = t;
     }
   }
+  return chosen;
+}
+
+/**
+ * What the tier adds over the base prices for a standard-speed usage, in nano-USD, rounded per
+ * category like priceResponse; null when no tier applies or a needed base price is missing.
+ */
+export function tierSurchargeNano(model: ModelPricing, usage: TokenCounts): number | null {
+  const tier = tierFor(model, usage);
+  if (tier === null) return null;
+  let nano = 0;
+  for (const c of CATEGORIES) {
+    const count = usage[c];
+    if (count <= 0) continue;
+    const base = model[c];
+    if (base === undefined) return null;
+    nano += Math.round(count * (tier[c] ?? base) * 1000) - Math.round(count * base * 1000);
+  }
+  return nano;
+}
+
+function effectivePrices(model: ModelPricing, speed: string, usage: TokenCounts): PriceSet | null {
+  if (speed === 'fast') return model.fast ?? null;
+  if (speed !== 'standard') return null;
+  const chosen = tierFor(model, usage);
   if (chosen === null) return model;
   const merged: PriceSet = {};
   for (const c of CATEGORIES) {
