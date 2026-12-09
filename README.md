@@ -61,7 +61,7 @@ Requirements: Claude Code and Node.js 22 or later on your `PATH`. The server is 
 From GitHub:
 
 ```
-/plugin marketplace add <owner>/agent-ledger-mcp
+/plugin marketplace add Pr0kop/agent-ledger-mcp
 /plugin install agent-ledger@agent-ledger
 ```
 
