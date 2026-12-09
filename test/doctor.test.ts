@@ -239,10 +239,9 @@ describe('price_check edge cases', () => {
       seed: 1208,
       sessions: [
         {
-          // Base tier 50 + 20 = 70; first tier 1000 + 40 = 1040 (base 520); second tier, 3000 prompt
-          // tokens, 6000 + 60 + 300 = 6360 (base 2120). Cost-state reports the tiered total, 7470 per
-          // million: base prices give 2710 of it, and the surcharges 520 + 4240 make up the rest. The
-          // fast response is not tiered, so it is not counted (cost-state leaves it out here).
+          // Base tier 50 + 20 = 70; first tier 1000 + 40 = 1040 (base 520); second tier (3000 prompt
+          // tokens) 6000 + 60 + 300 = 6360 (base 2120). Reported 7470 per million = base 2710 +
+          // surcharges 520 + 4240. The fast response is not tiered and not in cost-state.
           main: [tt(50), tt(500, { model: 'tt-m-20261201' }), tt(2000, { cache_read: 1000 }), tt(5000, { speed: 'fast' })],
           costState: {
             totalCostUSD: 0.00747,
@@ -312,7 +311,7 @@ describe('price_check edge cases', () => {
         'sp-m': { inputTokens: 0, outputTokens: 0, cacheReadInputTokens: 0, cacheCreationInputTokens: 1000, webSearchRequests: 0, costUSD: 0.002 },
       },
     };
-    // The second session is the one without split fields (sessions are ordered by id, so find its path).
+    // The second session is the one without split fields.
     await appendFile(fixture.sessions[1]!.mainPath, `${JSON.stringify(line)}\n`);
     const r = buildDoctorReport(await ledgerOf(fixture), table);
     expect(r.price_check).toEqual([{ model: 'sp-m', known: true, verified: true, sessions: 2, ratio: 1, note: null }]);
@@ -321,8 +320,8 @@ describe('price_check edge cases', () => {
   it('treats an entry with only the 5m or only the 1h split field as split', async () => {
     const root = await tmp();
     const fixture = await writeFixture(root, { seed: 1207, sessions: [{ main: [opus(10)] }] });
-    // 1000 tokens of cache creation each, of which the split names 400 (5m) or 600 (1h): a
-    // split-less reading would price all 1000 as 5 minute writes (0.002) and give a ratio of 2.5 or 0.56.
+    // 1000 cache creation tokens each, split 400 (5m) or 600 (1h); all 1000 priced as 5 minute writes
+    // (0.002) would give a ratio of 2.5 or 0.56.
     const entry = (extra: Record<string, number>, costUSD: number) => ({
       inputTokens: 0,
       outputTokens: 0,
@@ -659,7 +658,6 @@ describe('runCli', () => {
     expect(err.join('').split('Usage: node dist/cli.js doctor [--json]').length - 1).toBe(6);
   });
 
-  // Root ignores file modes, so the dir would not be read-only for it.
   it.skipIf(process.getuid?.() === 0)('runs with a config dir it cannot write that holds a valid salt, and uses that salt', async () => {
     const { io, out, root } = await setup();
     const dir = join(root, 'ro-config');
@@ -672,7 +670,6 @@ describe('runCli', () => {
       expect(out.join('').split('\n')).toContain('malformed 2');
       const cache = JSON.parse(await readFile(join(root, 'cache', CACHE_FILE), 'utf8')) as { salt_id: string };
       expect(cache.salt_id).toBe(createFingerprinter(salt).saltId);
-      // Nothing was written to the dir and its mode was not changed.
       expect((await stat(dir)).mode & 0o777).toBe(0o500);
       expect(await readdir(dir)).toEqual(['salt']);
     } finally {
@@ -716,7 +713,7 @@ describe('runCli', () => {
 
   it('an unexpected error prints the generic kind', async () => {
     const { io, err } = await setup();
-    // A plain Error has no code, so it is not a file system error; its message must stay hidden.
+    // A plain Error has no code, so it is not a file system error.
     const broken: CliIo = {
       ...io,
       out: () => {

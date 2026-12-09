@@ -6,7 +6,6 @@ const step = (model: string, tools: ToolSpec[], usage: typeof USAGE | null = USA
 });
 const opus = (tools: ToolSpec[]): Step => step('claude-opus-5-5', tools);
 
-/** Three loop rules in one main transcript: 4 x Read, a failing Bash run, a repeated Grep error. */
 export const loopsFixture: FixtureSpec = {
   seed: 801,
   sessions: [
@@ -34,7 +33,6 @@ export const loopsFixture: FixtureSpec = {
   ],
 };
 
-/** One main transcript and two subagents: cost split, cache writes, a tool error, a compaction. */
 export const subagentsFixture: FixtureSpec = {
   seed: 802,
   sessions: [
@@ -85,7 +83,6 @@ const opusUse = (input: number, output: number, extra: { branch?: string; id?: s
   response: { model: 'claude-opus-5-5', usage: { input, output }, tools: [], ...extra },
 });
 
-/** Three sessions, two projects, two branches and one response shared by two sessions. */
 export const branchesFixture: FixtureSpec = {
   seed: 803,
   sessions: [
@@ -122,7 +119,6 @@ const covSession = (id: string, input: number, start: string, reported: boolean)
   main: [opusUse(input, 0, { branch: 'main' })],
 });
 
-/** Five one-response sessions: coverage ok, ok, mismatch, partial and no reported cost. */
 export const coverageFixture: FixtureSpec = {
   seed: 804,
   sessions: [
@@ -141,7 +137,6 @@ const cmpSession = (id: string, input: number, start: string): SessionSpec => ({
   main: [opusUse(input, 0, { branch: 'main' })],
 });
 
-/** Two sessions per side, one opus response each: A costs 0.01 and 0.03, B costs 0.005 and 0.007. */
 export const compareFixture: FixtureSpec = {
   seed: 805,
   sessions: [

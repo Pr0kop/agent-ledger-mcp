@@ -52,8 +52,7 @@ export function buildDetectLoops(
   const found = sessionFindings(s, p, ctx.pricing);
   const ts = transcriptsOf(s, p.includeSubagents);
   const callsAnalysed = ts.reduce((n, t) => n + t.owned.reduce((m, r) => m + r.toolCalls.length, 0), 0);
-  // Cost is incomplete when a repeated call is unpriced, has no usage (no key then), has unpriced
-  // web search or a usage gap. The warnings cover every response of the analysed transcripts.
+  // cost_complete covers the repeated calls only; the warnings cover every response of the analysed transcripts.
   const complete = found.every((f) => f.wastedComplete);
   const totals = sumResponses(allResponses(s, p.includeSubagents), ctx.pricing);
   return {

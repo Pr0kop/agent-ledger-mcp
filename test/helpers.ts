@@ -14,7 +14,6 @@ export function tokens(p: Partial<TokenCounts>): TokenCounts {
 
 let nextMsgId = 0;
 
-/** A complete file summary with no records, plus the given fields. */
 export function fileSummary(p: Partial<FileSummary> = {}): FileSummary {
   return {
     v: 1,
@@ -44,7 +43,6 @@ export function fileSummary(p: Partial<FileSummary> = {}): FileSummary {
   };
 }
 
-/** A complete transcript (main unless an agentId is given) that owns the given responses. */
 export function transcript(
   owned: ResponseEvent[],
   p: { toolResults?: ToolResultEvent[]; path?: string; mtimeMs?: number; agentId?: string } = {},

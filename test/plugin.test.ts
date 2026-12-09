@@ -21,7 +21,7 @@ interface Marketplace {
   plugins: (Manifest & { source: string })[];
 }
 
-/** Variables src/config.ts reads today: the list derived from it must contain them all. */
+/** The list derived from src/config.ts must contain all of these. */
 const KNOWN_ENV_VARS = [
   'AGENT_LEDGER_CLAUDE_DIR',
   'CLAUDE_CONFIG_DIR',
@@ -69,7 +69,6 @@ const CI_STEPS = [
 /** True when `name` appears as a whole word, so a prefix of a longer documented name does not count. */
 const mentions = (text: string, name: string): boolean => new RegExp(`\\b${name}\\b`).test(text);
 
-/** Every `env.NAME` that src/config.ts reads plus its path variables, sorted and without duplicates. */
 function configEnvVars(): string[] {
   const names = [...read('src/config.ts').matchAll(/env\.([A-Z_]+)/g)].map((m) => m[1] ?? '');
   return [...new Set([...names, ...PATH_VARIABLES])].sort();
@@ -88,7 +87,6 @@ function filesUnder(path: string): string[] {
     });
 }
 
-/** Splits a Markdown file into its `key: value` frontmatter and the body after it. */
 function frontmatter(text: string): { fields: Record<string, string>; body: string } {
   const match = /^---\n([\s\S]*?)\n---\n/.exec(text);
   if (match === null) return { fields: {}, body: text };

@@ -100,7 +100,6 @@ describe('buildDetectLoops', () => {
       ],
     });
     s.subagents[0]!.owned[0]!.usageGaps = ['geo_non_global'];
-    // Every seed model is verified: mark Haiku unverified through an override.
     const pricing = mergePricing(table, { models: { 'claude-haiku-5-5': { verified: false } } });
     const res = buildDetectLoops(s, P, { ...ctx, pricing, overrideInvalid: true }, null);
     expect(res.warnings).toEqual([

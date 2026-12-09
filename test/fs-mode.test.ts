@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 
-// chmod fails with the code in `failWith` while it is set; every call and its path are recorded.
+// chmod fails with the code in `failWith` while it is set; every path is recorded.
 const chmodMock = vi.hoisted(() => ({ failWith: null as string | null, paths: [] as string[] }));
 vi.mock('node:fs/promises', async (importOriginal) => {
   const real = await importOriginal<typeof import('node:fs/promises')>();

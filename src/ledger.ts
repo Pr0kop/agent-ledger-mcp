@@ -19,7 +19,7 @@ export interface Transcript {
 }
 export interface Session {
   id: string;
-  projectDir: string; // directory name under projects/ (basename, not a path); memory only
+  projectDir: string; // directory name under projects/, not a path; memory only
   project: string | null;
   start: string | null;
   end: string | null;
@@ -45,9 +45,8 @@ export interface Ledger {
 export interface SummaryStore {
   get(path: string, size: number, mtimeMs: number): FileSummary | undefined;
   set(path: string, size: number, mtimeMs: number, s: FileSummary): void;
-  /** Forgets every entry; the next flush writes what was set since. */
   clear(): void;
-  /** Persists the entries; with `prune` (the default) entries not used since the last flush are dropped. */
+  /** With `prune` (the default), entries not used since the last flush are dropped. */
   flush(options?: { prune?: boolean }): Promise<void>;
 }
 export interface LedgerOptions {
@@ -109,7 +108,6 @@ function assignOwnership(sessions: Session[]): void {
   }
 }
 
-/** The later of two timestamps; one that does not parse counts as absent. */
 function latest(a: string | null, b: string | null): string | null {
   const ms = (ts: string | null): number => (ts === null ? Number.NaN : Date.parse(ts));
   if (!Number.isFinite(ms(b))) return Number.isFinite(ms(a)) ? a : null;
@@ -118,7 +116,7 @@ function latest(a: string | null, b: string | null): string | null {
 }
 
 async function buildLedger(o: LedgerOptions, discovery: Discovery): Promise<Ledger> {
-  // discover() has no logger: its failures (stat, list, unsafe file names) are logged here.
+  // discover() has no logger, so its failures are logged here.
   for (let i = 0; i < discovery.unreadable; i++) o.logger.event('file_unreadable');
   if (discovery.duplicateSessionIds > 0) {
     o.logger.event('duplicate_session_id', { count: discovery.duplicateSessionIds });
@@ -127,8 +125,7 @@ async function buildLedger(o: LedgerOptions, discovery: Discovery): Promise<Ledg
   try {
     return await buildOnce(o, discovery, attempt);
   } catch (error) {
-    // Cached summaries are validated when the cache is read, so this is a last resort: a cached
-    // summary that still breaks the build would break every call until the cache file is deleted.
+    // A last resort: a cached summary that breaks the build would break every call.
     if (attempt.cacheHits === 0) throw error;
     o.store.clear();
     o.logger.event('cache_reset');
@@ -160,7 +157,7 @@ async function buildOnce(o: LedgerOptions, discovery: Discovery, attempt: { cach
     try {
       summary = await o.adapter.parseFile(file.path, o.fp);
     } catch {
-      // The error may carry the file path in its message: count it, never keep or log it.
+      // The error may carry the file path: count it, never keep or log it.
       stats.unreadable++;
       o.logger.event('file_unreadable');
       return null;
@@ -216,8 +213,7 @@ async function buildOnce(o: LedgerOptions, discovery: Discovery, attempt: { cach
   sessions.sort((a, b) => byString(a.id, b.id));
   assignOwnership(sessions);
 
-  // A load that found no transcripts (a missing or empty projects dir, such as a doctor run with
-  // another Claude dir) must not empty a cache it may share with a server.
+  // A load that found no transcripts must not empty a cache it may share with a server.
   await o.store.flush({ prune: !discovery.projectsDirMissing && discovery.sessions.length > 0 });
   o.logger.event('ledger_loaded', {
     sessions: sessions.length,
@@ -253,14 +249,13 @@ export function createLedgerProvider(o: LedgerOptions): LedgerProvider {
     const current = signature(discovery);
     if (previous !== null && previous.signature === current) return previous.ledger;
     const ledger = await buildLedger(o, discovery);
-    // A file that failed to parse may succeed next time (EIO, EMFILE, a later chmod) without
-    // changing the signature, so such a ledger is not reused. Discovery-level failures do not
-    // count here: retrying cannot fix them.
+    // A failed parse may succeed later with the same signature, so that ledger is not reused;
+    // discovery-level failures are left out, as retrying cannot fix them.
     previous = ledger.stats.unreadable === discovery.unreadable ? { signature: current, ledger } : null;
     return ledger;
   };
   return {
-    // Parallel tool calls share one load: one discovery, one parse of each changed file, one flush.
+    // Parallel tool calls share one load.
     get() {
       inFlight ??= load().finally(() => {
         inFlight = null;
@@ -275,7 +270,6 @@ export function transcriptsOf(s: Session, includeSubagents: boolean): Transcript
   return includeSubagents ? [s.main, ...s.subagents] : [s.main];
 }
 
-/** Owned responses of the transcripts in `transcriptsOf` order, each in file order. */
 export function allResponses(s: Session, includeSubagents: boolean): ResponseEvent[] {
   return transcriptsOf(s, includeSubagents).flatMap((t) => t.owned);
 }

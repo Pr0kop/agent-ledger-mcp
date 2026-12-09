@@ -6,12 +6,10 @@ import { createServer } from '../server.js';
 
 const logger = createStderrLogger();
 
-// Logging is best effort: when the client closes the server's stderr, writes fail with EPIPE as
-// an error event on process.stderr, which without a listener would end the server.
+// A closed stderr emits EPIPE as an error event, which without a listener would end the server.
 process.stderr.on('error', () => undefined);
 
-// Errors outside tool handlers (a client that stops reading stdout gives EPIPE) would otherwise
-// reach Node's default handler, which prints the message and a stack with the install path.
+// Node's default handler would print the error with a stack that names the install path.
 const fail = (error: unknown): never => {
   logger.event('server_failed', { fs_error: isFsError(error) });
   process.exit(1);
@@ -25,7 +23,7 @@ try {
   await server.connect(new StdioServerTransport());
   logger.event('server_started');
 } catch (error) {
-  // The error may name a path (salt or cache directory): only its kind is logged, never its text.
+  // The error may name a path: only its kind is logged.
   logger.event('server_start_failed', { fs_error: isFsError(error) });
   process.exit(1);
 }

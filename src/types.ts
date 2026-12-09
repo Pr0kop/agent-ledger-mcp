@@ -14,10 +14,7 @@ export interface ToolCallEvent {
   fingerprint: string;
 }
 
-/**
- * Reasons a response's usage may not cover everything that was billed for it. Such a response is
- * still priced from its usage, and the cost it adds to is reported as a lower bound.
- */
+/** Why a usage may not cover all that was billed; such a response is priced as a lower bound. */
 export const USAGE_GAPS = [
   'iterations_multi', // usage.iterations lists more than one entry
   'iterations_other_type', // an iterations entry has a type other than message
@@ -69,8 +66,8 @@ export interface ParseStats {
   truncatedLast: boolean;
   syntheticLines: number;
   recordTypes: Record<string, number>; // every record `type` seen ('(none)' when absent)
-  missingFields: Record<string, number>; // keys from MISSING_FIELD_KEYS (exported by the parser)
-  unknownUsageKeys: Record<string, number>; // message.usage keys outside USAGE_KEYS (exported by the parser)
+  missingFields: Record<string, number>; // keys from MISSING_FIELD_KEYS
+  unknownUsageKeys: Record<string, number>; // message.usage keys outside USAGE_KEYS
   usageMismatch: number; // lines whose usage differs from the first line of the same message.id
   iterationTypes: Record<string, number>; // type of every usage.iterations entry, per response ('(none)' when absent)
 }

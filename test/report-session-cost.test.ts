@@ -199,8 +199,6 @@ describe('buildSessionCost', () => {
       ],
     });
     const res = buildSessionCost(s, { includeSubagents: true }, ctx('basic', true), NONE);
-    // Data warnings, then unverified models by name, missing usage, web search, usage gaps, the
-    // override, and the reconciliation sentence last.
     expect(res.warnings).toEqual([
       W.malformed(1),
       W.shared(1),
@@ -287,7 +285,7 @@ describe('usage gaps', () => {
         },
       ],
     });
-    // Without subagents the result itself is complete: the clause points at the subagents left out.
+    // Without subagents the result is complete: the clause points at the subagents left out.
     const without = buildSessionCost(s, { includeSubagents: false }, ctx(), NONE);
     expect(without).toMatchObject({ cost_complete: true, unpriced_models: [], reconciliation: { status: 'partial' } });
     expect(without.warnings).toEqual([W.partial(without.reconciliation!.coverage, { subagentsLeftOut: true })]);

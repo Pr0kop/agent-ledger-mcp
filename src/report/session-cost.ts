@@ -97,7 +97,6 @@ export const SessionCostSchema = z
   .strict();
 export type SessionCostResult = z.infer<typeof SessionCostSchema>;
 
-/** The first record's branch, and how many distinct branches the session's owned responses show. */
 export function sessionBranch(s: Session): { branch: string | null; branchCount: number } {
   const first = s.main.summary.firstGitBranch;
   const seen = new Set<string>();
@@ -160,7 +159,7 @@ function modelRows(totals: CostTotals): SessionCostResult['models'] {
     .map(({ nano, ...rest }) => ({ ...rest, cost_usd: nano === null ? null : usd(nano) }));
 }
 
-/** How many subagents and tools a result lists; a smaller limit keeps a result within the size cap. */
+/** Smaller limits keep a result within the size cap. */
 export interface SessionCostLimits {
   subagents: number;
   tools: number;
@@ -196,8 +195,6 @@ export function buildSessionCost(
 
   const warnings = [...dataWarnings(ts), ...costWarnings(totals, ctx.pricing, ctx.overrideInvalid)];
   if (reconciliation?.status === 'partial') {
-    // The clauses point at this result's unpriced_models and warnings, and, without subagents, at
-    // the subagent responses the reconciliation counts but this result leaves out.
     const subagentTotals = p.includeSubagents ? null : sumResponses(s.subagents.flatMap((t) => t.owned), ctx.pricing);
     warnings.push(
       W.partial(reconciliation.coverage, {

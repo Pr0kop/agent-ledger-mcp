@@ -20207,8 +20207,7 @@ function sumResponses(rs, table) {
     missingUsage: 0,
     unpricedWebSearch: 0,
     usageGaps: Object.fromEntries(USAGE_GAPS.map((g) => [g, 0])),
-    // A null prototype keeps a model id such as `__proto__` an ordinary key; it is copied to a
-    // plain object before it is returned.
+    // A null prototype keeps a model id such as `__proto__` an ordinary key.
     models: /* @__PURE__ */ Object.create(null)
   };
   const unpriced = /* @__PURE__ */ new Set();
@@ -20379,10 +20378,7 @@ var isAbsent = (error62) => {
 };
 var Walker = class {
   unreadable = 0;
-  /**
-   * lstat without following links. Every failure counts as unreadable, except a missing
-   * path when `optional` (a session without a subagents directory is normal).
-   */
+  /** A missing path is not a failure when `optional`: a session may have no subagents directory. */
   async entry(path, optional2 = false) {
     try {
       const st = await lstat2(path);
@@ -20394,7 +20390,6 @@ var Walker = class {
       return { kind: "absent" };
     }
   }
-  /** Lists a directory that was just seen by `entry`; any failure counts as unreadable. */
   async names(dir) {
     try {
       return (await readdir2(dir)).sort(byString);
@@ -20403,7 +20398,7 @@ var Walker = class {
       return [];
     }
   }
-  /** A file stem becomes an id in results: one that is not a safe id is skipped and counted. */
+  /** A file stem becomes an id in results, so an unsafe one is skipped. */
   safeId(stem) {
     if (SAFE_ID.test(stem)) return true;
     this.unreadable++;
@@ -20429,10 +20424,6 @@ var Walker = class {
     }
     return found.sort((a, b) => byString(a.agentId, b.agentId));
   }
-  /**
-   * A subagent's meta, or null when it is missing, not a regular file, larger than
-   * META_MAX_BYTES or not a JSON object. A failure other than a missing file counts as unreadable.
-   */
   async meta(path) {
     let text;
     try {
@@ -20659,8 +20650,7 @@ var USAGE_KEYS = [
   "server_tool_use",
   "iterations",
   "inference_geo",
-  // A breakdown of output_tokens (such as the thinking tokens among them), not tokens on top of
-  // them: pricing output_tokens already covers it, so it is known and not priced again.
+  // A breakdown of output_tokens, not tokens on top of them: known, and not priced again.
   "output_tokens_details"
 ];
 var SAFE_STAT = /^[A-Za-z0-9_.-]{1,40}$/;

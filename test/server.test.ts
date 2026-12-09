@@ -40,7 +40,7 @@ afterEach(async () => {
   }
 });
 
-/** Log lines are an event name plus numeric or boolean fields: no path, no canary, no text. */
+/** Log lines: an event name plus numeric or boolean fields, no path, canary or text. */
 function expectCleanLogs(h: Harness): void {
   for (const line of h.logs) {
     expect(line).toMatch(LOG_LINE);
@@ -62,7 +62,6 @@ function tempDir(): string {
   return dir;
 }
 
-/** A successful call: structuredContent equals the text JSON, and the text fits the cap. */
 async function okCall<T>(h: Harness, tool: string, args: Record<string, unknown>): Promise<T> {
   const res = await h.call(tool, args);
   expect(res.isError, res.text).toBe(false);
@@ -83,7 +82,7 @@ const opus = (tools: ToolSpec[] = [], input = 100): Step => ({
   response: { model: 'claude-opus-5-5', usage: { input, output: 10 }, tools },
 });
 
-/** n one-response sessions, starting one hour apart, so newest first is the reverse order. */
+/** Sessions start one hour apart, so newest first is the reverse order. */
 function manySessions(n: number, seed: number, extra: (i: number) => Partial<SessionSpec> = () => ({})): FixtureSpec {
   return {
     seed,
@@ -97,7 +96,7 @@ function manySessions(n: number, seed: number, extra: (i: number) => Partial<Ses
 }
 
 const MULTIBYTE = ['ż', 'ó', 'ł', '日', '本', '\u{1f600}', 'é', '\u{1f680}'];
-/** A title of 120 code points, unique per index, mostly 2 to 4 bytes each in UTF-8. */
+/** 120 code points, mostly 2 to 4 bytes each in UTF-8. */
 function longTitle(i: number): string {
   const tail = Array.from({ length: 116 }, (_, k) => MULTIBYTE[(i + k) % MULTIBYTE.length]!).join('');
   return `${String(i).padStart(3, '0')}-${tail}`;
@@ -173,7 +172,6 @@ describe('tool registration', () => {
     expect(cmp.b.session_ids).toEqual(['subag1']);
     expect(cmp.cost_basis).toBe(COST_BASIS);
 
-    // Errors carry only the sentence, without structured content.
     expect(await errCall(h, 'session_cost', { session_id: 'zzzzzz' })).toBe(NOT_FOUND('zzzzzz'));
   });
 });
@@ -497,7 +495,6 @@ describe('session ids', () => {
 });
 
 describe('failures and logs', () => {
-  // Root ignores file modes, so the dir would not be read-only for it.
   it.skipIf(process.getuid?.() === 0)('starts with a config dir it cannot write that holds a valid salt, and uses that salt', async () => {
     const dir = join(tempDir(), 'ro-config');
     mkdirSync(dir);
@@ -511,7 +508,6 @@ describe('failures and logs', () => {
       const cache = JSON.parse(readFileSync(join(h.dirs.cacheDir, CACHE_FILE), 'utf8')) as { salt_id: string };
       expect(cache.salt_id).toBe(createFingerprinter(salt).saltId);
       expect(h.logs).not.toContain('agent-ledger salt_replaced');
-      // Nothing was written to the dir and its mode was not changed.
       expect(statSync(dir).mode & 0o777).toBe(0o500);
       expect(readdirSync(dir)).toEqual(['salt']);
     } finally {

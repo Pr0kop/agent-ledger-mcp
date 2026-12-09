@@ -23,11 +23,7 @@ const ctx: ReportContext = {
   overrideInvalid: true,
 };
 
-/**
- * The contrived worst case: 12 models, 25 subagents (20 listed plus the rollup), 10 tool names of
- * 70 characters, every usage gap, an unverified model, the invalid override, a partial
- * reconciliation with its unpriced clause and the stale "current" warning.
- */
+/** A contrived worst case for the size cap: long lists, long tool names and many warnings. */
 function worstCase(): Session {
   const tools = Array.from({ length: 10 }, (_, i) => `mcp__contrived_server_${i}__${'t'.repeat(70)}`.slice(0, 70));
   const main = transcript(
@@ -117,7 +113,7 @@ describe('session_cost size guard', () => {
     expect(hopeless.warnings).toEqual([W.shortened.session_cost(true, true)]);
     expect(seen).toHaveLength(31);
 
-    // No subagents listed (include_subagents false): only tools are cut, and the warning says so.
+    // No subagents listed (include_subagents false): only tools are cut.
     seen.length = 0;
     const toolsOnly = fitSessionCost(stub(6000, 400, 0));
     expect(toolsOnly.top_tools.length).toBeLessThan(10);

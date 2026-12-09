@@ -111,7 +111,6 @@ export interface ResponseCost {
 
 const CATEGORIES = ['input', 'output', 'cache_read', 'cache_write_5m', 'cache_write_1h'] as const;
 
-/** The prompt tier whose threshold the usage's prompt tokens exceed (the highest such), or null for base prices. */
 function tierFor(model: ModelPricing, usage: TokenCounts): PriceTier | null {
   const prompt = usage.input + usage.cache_read + usage.cache_write_5m + usage.cache_write_1h;
   let chosen: PriceTier | null = null;
@@ -123,10 +122,7 @@ function tierFor(model: ModelPricing, usage: TokenCounts): PriceTier | null {
   return chosen;
 }
 
-/**
- * What the tier adds over the base prices for a standard-speed usage, in nano-USD, rounded per
- * category like priceResponse; null when no tier applies or a needed base price is missing.
- */
+/** For a standard-speed usage; rounded per category like priceResponse. */
 export function tierSurchargeNano(model: ModelPricing, usage: TokenCounts): number | null {
   const tier = tierFor(model, usage);
   if (tier === null) return null;

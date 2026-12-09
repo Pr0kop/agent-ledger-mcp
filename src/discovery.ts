@@ -20,7 +20,7 @@ export interface DiscoveredSubagent extends DiscoveredFile {
 }
 export interface DiscoveredSession {
   id: string;
-  projectDir: string; // directory name under projects/, not a path
+  projectDir: string;
   main: DiscoveredFile;
   subagents: DiscoveredSubagent[];
 }
@@ -47,10 +47,7 @@ const isAbsent = (error: unknown): boolean => {
 class Walker {
   unreadable = 0;
 
-  /**
-   * lstat without following links. Every failure counts as unreadable, except a missing
-   * path when `optional` (a session without a subagents directory is normal).
-   */
+  /** A missing path is not a failure when `optional`: a session may have no subagents directory. */
   async entry(path: string, optional = false): Promise<Entry> {
     try {
       const st = await lstat(path);
@@ -63,7 +60,6 @@ class Walker {
     }
   }
 
-  /** Lists a directory that was just seen by `entry`; any failure counts as unreadable. */
   async names(dir: string): Promise<string[]> {
     try {
       return (await readdir(dir)).sort(byString);
@@ -73,7 +69,7 @@ class Walker {
     }
   }
 
-  /** A file stem becomes an id in results: one that is not a safe id is skipped and counted. */
+  /** A file stem becomes an id in results, so an unsafe one is skipped. */
   safeId(stem: string): boolean {
     if (SAFE_ID.test(stem)) return true;
     this.unreadable++;
@@ -102,10 +98,6 @@ class Walker {
     return found.sort((a, b) => byString(a.agentId, b.agentId));
   }
 
-  /**
-   * A subagent's meta, or null when it is missing, not a regular file, larger than
-   * META_MAX_BYTES or not a JSON object. A failure other than a missing file counts as unreadable.
-   */
   async meta(path: string): Promise<SubagentMeta | null> {
     let text: string;
     try {
@@ -132,7 +124,6 @@ class Walker {
   }
 }
 
-/** A meta string: null when absent or not a string, OTHER when it fails its pattern. */
 const kept = (value: unknown, pattern: RegExp): string | null =>
   typeof value !== 'string' ? null : pattern.test(value) ? value : OTHER;
 const isDepth = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;

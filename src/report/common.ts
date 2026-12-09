@@ -47,10 +47,7 @@ export const W = {
       `${n} responses carry a token or web search count that is not a whole number from 0 to 1,000,000,000, and a rejected usage count is left out of the price: the cost is a lower bound`,
   } satisfies Record<UsageGap, (n: number) => string>,
   overrideInvalid: 'pricing override file is invalid and was ignored',
-  /**
-   * `unpriced` and `lowerBound` describe this result's own totals; `subagentsLeftOut` says that
-   * subagent responses the result leaves out (include_subagents false) are unpriced or a lower bound.
-   */
+  /** `unpriced` and `lowerBound` describe this result's totals, `subagentsLeftOut` the subagents it leaves out. */
   partial: (c: number, more: { unpriced?: boolean; lowerBound?: boolean; subagentsLeftOut?: boolean } = {}): string =>
     [
       `computed cost is below Claude Code's reported cost (coverage ${c}): background calls do not appear in the transcript, and responses shared with an earlier session are counted there`,
@@ -62,7 +59,7 @@ export const W = {
     ].join(''),
   mismatch: (c: number): string =>
     `computed cost is above Claude Code's reported cost (coverage ${c}): the session was probably resumed or forked`,
-  // One fixed sentence per combination of shortened parts; tools are cut only once no subagent is listed.
+  // Tools are cut only once no subagent is listed.
   shortened: {
     session_cost: (subagents: boolean, tools: boolean): string =>
       `the result was shortened to fit the size limit: ${

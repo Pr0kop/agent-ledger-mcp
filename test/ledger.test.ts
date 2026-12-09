@@ -238,8 +238,7 @@ describe('ledger', () => {
         { id: SID_Q, project: 'proj', main: [resp()] },
       ],
     });
-    // Q's main file fails once (a transient EIO), then parses; no file changes on disk.
-    // A file with an unsafe name is a discovery-level failure that retrying cannot fix.
+    // Q's main file fails once (EIO) with no change on disk; an unsafe name fails at discovery.
     const flaky = fixture.sessions[1]!.mainPath;
     await writeFile(join(dirname(flaky), 'unsafe name.jsonl'), '{}\n');
     let failuresLeft = 1;
@@ -270,7 +269,7 @@ describe('ledger', () => {
 
     const second = await provider.get();
     expect(second).not.toBe(first);
-    expect(calls).toBe(4); // only the failed file is parsed again; the good ones come from the store
+    expect(calls).toBe(4); // only the failed file is parsed again
     expect(second.stats).toMatchObject({ parsed: 1, cacheHits: 2, unreadable: 1 });
     expect(second.sessions.map((s) => s.id)).toEqual([SID_Q, SID_P]);
 
@@ -322,7 +321,7 @@ describe('ledger', () => {
       return out;
     };
     const tied = await owners(() => false);
-    expect(tied.get('msg_tie_main')).toBe('Q:main'); // mains first, then the smaller session id (SID_Q)
+    expect(tied.get('msg_tie_main')).toBe('Q:main'); // mains first, then the smaller session id
     expect(tied.get('msg_tie_sub')).toBe('Q:agent-a01'); // subagents of one session: the smaller agent id
     expect(tied.get('msg_tie_session')).toBe('Q:agent-b02'); // session id before agent id: Q's b02 before P's a00
 

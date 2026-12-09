@@ -5,8 +5,8 @@ const call = (tool: ToolSpec): Step => ({
   response: { model: 'claude-opus-5-5', usage: { input: 100, output: 50 }, tools: [tool] },
 });
 
-// Rule order is R1, then R3, then R2, and a claimed call is never used again. Every call here also
-// repeats one error inside the window, so R2 must find nothing left to claim.
+// Rules claim calls in order R1, R3, R2, each call once. Every call also repeats an error inside the
+// window, so R2 finds nothing left to claim.
 export default defineCase({
   name: 'loops-precedence',
   fixture: {
@@ -35,12 +35,11 @@ export default defineCase({
       args: { session_id: 'prec01' },
       expect: {
         findings: [
-          // positions 0..3 share one fingerprint (input x): R1 claims them before R3 and R2
+          // 0..3 share one fingerprint (input x)
           { rule: 'R1', tool: 'Bash', count: 4, first: 0, last: 3 },
-          // positions 4..7 have distinct inputs and fail in a row: R3 claims them before R2
+          // 4..7 have distinct inputs and fail in a row
           { rule: 'R3', tool: 'Bash', count: 4, first: 4, last: 7 },
         ],
-        // one R1 finding and one R3 finding
         findings_total: 2,
       },
     },

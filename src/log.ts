@@ -23,12 +23,11 @@ export interface Logger {
 const KEY_PATTERN = /^[a-z_]{1,40}$/;
 const ERRNO_CODE = /^E[A-Z0-9]+$/;
 
-/** The `code` of an error object, such as ENOENT or ERR_INVALID_ARG_TYPE; undefined when there is none. */
 export function errnoCode(error: unknown): unknown {
   return typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
 }
 
-/** True for file system errors (an errno code such as EACCES or ENOENT), false for Node's ERR_* codes. */
+/** True for errno codes such as EACCES, false for Node's ERR_* codes. */
 export function isFsError(error: unknown): boolean {
   const code = errnoCode(error);
   return typeof code === 'string' && ERRNO_CODE.test(code);
@@ -57,8 +56,7 @@ export function createStderrLogger(
       try {
         write(`${formatLine(name, fields)}\n`);
       } catch {
-        // A writer that throws must not stop the server: the line is lost, the work goes on. A
-        // closed stderr pipe fails later, as an error event the entry points listen to.
+        // A writer that throws must not stop the server: the line is lost.
       }
     },
   };

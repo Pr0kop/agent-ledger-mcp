@@ -36,7 +36,7 @@ describe('labels', () => {
     expect(labelMatches('alpha', null, 'project', 'none', fp)).toBe(false);
     expect(labelMatches('b-ed1bc46e4bbe', 'alpha', 'branch', 'none', fp)).toBe(true);
     expect(labelMatches('b-ed1bc46e4bbe', 'alpha', 'project', 'none', fp)).toBe(false);
-    // In full (as in basic) the label is the plain name, so only the plain name matches.
+    // In full, as in basic, the label is the plain name.
     expect(labelMatches('alpha', 'alpha', 'project', 'full', fp)).toBe(true);
     expect(labelMatches('main', 'main', 'branch', 'full', fp)).toBe(true);
     expect(labelMatches('p-c6f5ebbce1cb', 'alpha', 'project', 'full', fp)).toBe(false);
@@ -56,7 +56,7 @@ describe('createTitleReader', () => {
     await read(tr('/a', 2));
     await read(tr('/b', 1));
     expect(readTitle).toHaveBeenCalledTimes(3);
-    // One entry per path: a newer mtime replaces the older one instead of adding to it.
+    // One entry per path: a newer mtime replaces the older one.
     await read(tr('/a', 1));
     expect(readTitle).toHaveBeenCalledTimes(4);
     await read(tr('/a', 1));

@@ -233,7 +233,7 @@ describe('buildListSessions', () => {
     // 12:00+02:00 is exactly 10:00Z, the start of Q.
     expect(ids(ok(ledger, { since: '2026-11-02T12:00:00+02:00' }).rows)).toEqual(['ccccc3', 'bbbbb2']);
     expect(ids(ok(ledger, { until: '2026-11-02T12:00:00+02:00' }).rows)).toEqual(['aaaaa1']);
-    // 06:00-05:00 is 11:00Z, so Q is inside; an implementation that ignored the offset would drop it.
+    // 06:00-05:00 is 11:00Z, so Q is inside.
     expect(ids(ok(ledger, { until: '2026-11-02T06:00:00-05:00' }).rows)).toEqual(['bbbbb2', 'aaaaa1']);
     expect(ids(ok(ledger, { since: '2026-11-02T11:30:00+02:00' }).rows)).toEqual(['ccccc3', 'bbbbb2']);
     expect(ids(ok(ledger, { since: '2026-11-02T12:30:00+02:00' }).rows)).toEqual(['ccccc3']);
@@ -405,7 +405,7 @@ describe('buildListSessions', () => {
       coverage_status: 'ok',
       loop_findings: 1,
     });
-    // The totals count the filtered branch only, where every response is priced.
+    // The totals count the filtered branch only.
     expect(res.totals).toMatchObject({ sessions: 1, cost_usd: 0.004, cost_complete: true, unpriced_models: [] });
   });
 

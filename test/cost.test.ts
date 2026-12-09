@@ -83,7 +83,6 @@ describe('cost helpers', () => {
       usage_count_invalid: 0,
     });
     expect(isComplete(totals)).toBe(false);
-    // An unpriced response is already incomplete: its gaps are not counted again.
     const unpriced = sumResponses([r('claude-mystery-9', { input: 10 }, { usageGaps: ['iterations_multi'] })], seed);
     expect(unpriced.usageGaps.iterations_multi).toBe(0);
   });

@@ -37103,10 +37103,7 @@ var isAbsent = (error62) => {
 };
 var Walker = class {
   unreadable = 0;
-  /**
-   * lstat without following links. Every failure counts as unreadable, except a missing
-   * path when `optional` (a session without a subagents directory is normal).
-   */
+  /** A missing path is not a failure when `optional`: a session may have no subagents directory. */
   async entry(path, optional2 = false) {
     try {
       const st = await lstat2(path);
@@ -37118,7 +37115,6 @@ var Walker = class {
       return { kind: "absent" };
     }
   }
-  /** Lists a directory that was just seen by `entry`; any failure counts as unreadable. */
   async names(dir) {
     try {
       return (await readdir2(dir)).sort(byString);
@@ -37127,7 +37123,7 @@ var Walker = class {
       return [];
     }
   }
-  /** A file stem becomes an id in results: one that is not a safe id is skipped and counted. */
+  /** A file stem becomes an id in results, so an unsafe one is skipped. */
   safeId(stem) {
     if (SAFE_ID.test(stem)) return true;
     this.unreadable++;
@@ -37153,10 +37149,6 @@ var Walker = class {
     }
     return found.sort((a, b) => byString(a.agentId, b.agentId));
   }
-  /**
-   * A subagent's meta, or null when it is missing, not a regular file, larger than
-   * META_MAX_BYTES or not a JSON object. A failure other than a missing file counts as unreadable.
-   */
   async meta(path) {
     let text2;
     try {
@@ -37391,7 +37383,7 @@ function createLedgerProvider(o) {
     return ledger;
   };
   return {
-    // Parallel tool calls share one load: one discovery, one parse of each changed file, one flush.
+    // Parallel tool calls share one load.
     get() {
       inFlight ??= load().finally(() => {
         inFlight = null;
@@ -37421,8 +37413,7 @@ var USAGE_KEYS = [
   "server_tool_use",
   "iterations",
   "inference_geo",
-  // A breakdown of output_tokens (such as the thinking tokens among them), not tokens on top of
-  // them: pricing output_tokens already covers it, so it is known and not priced again.
+  // A breakdown of output_tokens, not tokens on top of them: known, and not priced again.
   "output_tokens_details"
 ];
 var SAFE_STAT = /^[A-Za-z0-9_.-]{1,40}$/;
@@ -37991,8 +37982,7 @@ function sumResponses(rs, table) {
     missingUsage: 0,
     unpricedWebSearch: 0,
     usageGaps: Object.fromEntries(USAGE_GAPS.map((g) => [g, 0])),
-    // A null prototype keeps a model id such as `__proto__` an ordinary key; it is copied to a
-    // plain object before it is returned.
+    // A null prototype keeps a model id such as `__proto__` an ordinary key.
     models: /* @__PURE__ */ Object.create(null)
   };
   const unpriced = /* @__PURE__ */ new Set();
@@ -38106,10 +38096,7 @@ var W = {
     usage_count_invalid: (n) => `${n} responses carry a token or web search count that is not a whole number from 0 to 1,000,000,000, and a rejected usage count is left out of the price: the cost is a lower bound`
   },
   overrideInvalid: "pricing override file is invalid and was ignored",
-  /**
-   * `unpriced` and `lowerBound` describe this result's own totals; `subagentsLeftOut` says that
-   * subagent responses the result leaves out (include_subagents false) are unpriced or a lower bound.
-   */
+  /** `unpriced` and `lowerBound` describe this result's totals, `subagentsLeftOut` the subagents it leaves out. */
   partial: (c, more = {}) => [
     `computed cost is below Claude Code's reported cost (coverage ${c}): background calls do not appear in the transcript, and responses shared with an earlier session are counted there`,
     more.unpriced === true ? "; some responses are also unpriced or not counted (see unpriced_models and warnings)" : "",
@@ -38117,7 +38104,7 @@ var W = {
     more.subagentsLeftOut === true ? "; some subagent responses, which this result leaves out, are also unpriced, not counted or a lower bound (call session_cost with include_subagents true)" : ""
   ].join(""),
   mismatch: (c) => `computed cost is above Claude Code's reported cost (coverage ${c}): the session was probably resumed or forked`,
-  // One fixed sentence per combination of shortened parts; tools are cut only once no subagent is listed.
+  // Tools are cut only once no subagent is listed.
   shortened: {
     session_cost: (subagents, tools) => `the result was shortened to fit the size limit: ${subagents && tools ? "subagents lists no subagents (all are counted in subagents_other) and top_tools lists fewer tools" : subagents ? "subagents lists fewer subagents (the rest are counted in subagents_other)" : "top_tools lists fewer tools"}`,
     compare_sessions: (a, b) => `the result was shortened to fit the size limit: ${a && b ? "a.session_ids and b.session_ids list only some of the sessions of their side (a.sessions and b.sessions give the counts)" : a ? "a.session_ids lists only some of the sessions of side a (a.sessions gives the count)" : "b.session_ids lists only some of the sessions of side b (b.sessions gives the count)"}`

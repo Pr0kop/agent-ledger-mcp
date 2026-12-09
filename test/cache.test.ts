@@ -182,7 +182,6 @@ describe('disk cache', () => {
     const a = await store(dir);
     expect(a.logger.lines).toEqual(['agent-ledger cache_reset']);
     expect(a.s.get('/x/y.jsonl', 1, 2)).toBeUndefined();
-    // A missing cache dir or file is a normal first start.
     expect((await store(join(tmp(), 'none'))).logger.lines).toEqual([]);
   });
 
@@ -338,7 +337,7 @@ describe('disk cache', () => {
     for (const entry of Object.values(doc.entries)) entry.summary = {};
     writeFileSync(file, JSON.stringify(doc));
 
-    // Dropping a damaged entry is silent: the file is simply parsed again.
+    // Dropping a damaged entry is silent.
     const reader = await store(cacheDir);
     expect(reader.logger.lines).toEqual([]);
     const again = await loadWith(fixture.claudeDir, cacheDir);
@@ -450,7 +449,7 @@ describe('cache entry validation', () => {
     };
     const logger = createMemoryLogger();
     await expect(loadLedger({ claudeDir: fixture.claudeDir, fp, adapter: claudeCodeAdapter, store, logger })).rejects.toThrow();
-    // A store failure is not a file failure: nothing is counted or logged as unreadable.
+    // A store failure is not a file failure: nothing is logged as unreadable.
     expect(logger.lines).toEqual([]);
   });
 });
@@ -477,7 +476,6 @@ describe('cache pruning', () => {
     expect(entryCount(cacheDir)).toBe(2);
     await loadWith(join(tmp(), 'no-claude-dir'), cacheDir);
     expect(entryCount(cacheDir)).toBe(2);
-    // The original dir still hits the cache.
     expect((await loadWith(fixture.claudeDir, cacheDir)).ledger.stats.cacheHits).toBe(2);
   });
 

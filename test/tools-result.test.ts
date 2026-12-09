@@ -24,7 +24,6 @@ interface Call {
   truncated: boolean;
 }
 
-/** A build callback whose size depends only on the page, recording every call. */
 function recorder(): { build: (page: string[], next: number | null, truncated: boolean) => Page; calls: Call[] } {
   const calls: Call[] = [];
   return {

@@ -19,17 +19,14 @@ export type Resolution =
   | { ok: true; session: Session; resolved: Resolved | null; warnings: string[] }
   | { ok: false; error: string };
 
-// Neutral on purpose: the later session may be this one after /clear or /resume, or a second
-// session running in the same project, so the result cannot say which one the caller means.
+// Neutral on purpose: the later session may be this one after /clear or /resume, or another one.
 export const STALE_ENV_WARNING =
   '"current" is the session the server started with, and another session in this project has later activity: pass an explicit session id if you mean a different one';
 
-/** The input without control characters, as code points. */
 function visible(input: string): string[] {
   return Array.from(input.replace(/\p{Cc}/gu, ''));
 }
 
-/** The input as it may appear in an error sentence: no control characters, at most 64 characters. */
 function echo(input: string): string {
   return visible(input).slice(0, ECHO_MAX).join('');
 }
@@ -43,8 +40,6 @@ const listed = (sessions: Session[]): string =>
 function resolveCurrent(ledger: Ledger, ctx: { sessionIdEnv: string | null; cwd: string }): Resolution {
   const fromEnv = ctx.sessionIdEnv === null ? undefined : ledger.byId.get(ctx.sessionIdEnv);
   if (fromEnv !== undefined) {
-    // The id is read once at server start; after /clear or /resume the server may keep running
-    // in a newer session of the same project.
     const newer = ledger.sessions.some((s) => s.projectDir === fromEnv.projectDir && s.main.mtimeMs > fromEnv.main.mtimeMs);
     return {
       ok: true,
@@ -88,8 +83,7 @@ export function resolveSession(
   const query = input.toLowerCase();
   if (query === 'current') return resolveCurrent(ledger, ctx);
   const found = (session: Session): Resolution => ({ ok: true, session, resolved: null, warnings: [] });
-  // Whole ids come first: an id shorter than the prefix minimum still resolves, and an id that
-  // differs from another only in case is found by its exact spelling.
+  // Exact ids first: an id below the prefix minimum still resolves, and case variants match exactly.
   const exact = ledger.byId.get(input);
   if (exact !== undefined) return found(exact);
   const shown = echo(query);

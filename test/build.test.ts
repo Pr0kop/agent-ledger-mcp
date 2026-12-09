@@ -14,7 +14,7 @@ function tmp(): string {
   return dir;
 }
 
-/** The packages bundled today; a bundle that drops or adds one must update its notices and this list. */
+/** A bundle that adds or drops a package must update its notices and this list. */
 const BUNDLED = [
   '@modelcontextprotocol/sdk',
   'ajv',
