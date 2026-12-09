@@ -7,7 +7,8 @@ export interface CallRecord {
   fp: string;
   isError: boolean;
   errorFp: string | null;
-  costShareNano: number | null;
+  costShareNano: number | null; // null: not added to wasted cost
+  costComplete: boolean; // false: the share is missing or a lower bound
   unpricedKey: string | null;
 }
 export type LoopRule = 'R1' | 'R2' | 'R3';
@@ -39,7 +40,9 @@ export function callSequence(t: Transcript, table: PricingTable): CallRecord[] {
   for (const r of t.owned) {
     if (r.toolCalls.length === 0) continue;
     const cost = priceResponse(r, table);
-    const share = cost.nano === null ? null : cost.nano / r.toolCalls.length;
+    // Unpriced web search would make the share too low: such a call is left out like an unpriced one.
+    const share = cost.nano === null || cost.unpricedWebSearch > 0 ? null : cost.nano / r.toolCalls.length;
+    const complete = share !== null && r.usageGaps.length === 0;
     for (const call of r.toolCalls) {
       // An invalid tool_use id is stored as '' and never matches a result.
       const res = call.toolUseId === '' ? undefined : resultById.get(call.toolUseId);
@@ -50,6 +53,7 @@ export function callSequence(t: Transcript, table: PricingTable): CallRecord[] {
         isError: res?.isError ?? false,
         errorFp: res?.errorFingerprint ?? null,
         costShareNano: share,
+        costComplete: complete,
         unpricedKey: cost.unpricedKey,
       });
     }
@@ -69,8 +73,8 @@ function finish(
   let wastedComplete = true;
   const unpriced = new Set<string>();
   for (const c of later) {
-    if (c.costShareNano === null) wastedComplete = false;
-    else wastedNano += c.costShareNano;
+    if (c.costShareNano !== null) wastedNano += c.costShareNano;
+    if (!c.costComplete) wastedComplete = false;
     if (c.unpricedKey !== null) unpriced.add(c.unpricedKey);
   }
   return {

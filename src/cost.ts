@@ -1,5 +1,5 @@
 import { lookupModel, priceResponse, type PricingTable } from './pricing.js';
-import type { CostStateEvent, ResponseEvent, TokenCounts } from './types.js';
+import { USAGE_GAPS, type CostStateEvent, type ResponseEvent, type TokenCounts, type UsageGap } from './types.js';
 
 export const COST_BASIS = 'API-equivalent cost at list prices (USD); subscription plans are billed differently';
 
@@ -28,6 +28,8 @@ export interface CostTotals {
   unpriced: string[];
   missingUsage: number;
   unpricedWebSearch: number;
+  /** Priced responses per usage gap: each makes the cost a lower bound. */
+  usageGaps: Record<UsageGap, number>;
   models: Record<string, ModelTotals>;
 }
 
@@ -46,7 +48,11 @@ function addTokens(into: TokenCounts, from: TokenCounts): void {
 export function sumResponses(rs: Iterable<ResponseEvent>, table: PricingTable): CostTotals {
   const totals: CostTotals = {
     nano: 0, writeNano: 0, tokens: emptyTokens(), responses: 0, unpricedResponses: 0,
-    unpriced: [], missingUsage: 0, unpricedWebSearch: 0, models: Object.create(null) as Record<string, ModelTotals>,
+    unpriced: [], missingUsage: 0, unpricedWebSearch: 0,
+    usageGaps: Object.fromEntries(USAGE_GAPS.map((g) => [g, 0])) as Record<UsageGap, number>,
+    // A null prototype keeps a model id such as `__proto__` an ordinary key; it is copied to a
+    // plain object before it is returned.
+    models: Object.create(null) as Record<string, ModelTotals>,
   };
   const unpriced = new Set<string>();
   for (const r of rs) {
@@ -71,6 +77,7 @@ export function sumResponses(rs: Iterable<ResponseEvent>, table: PricingTable): 
       totals.writeNano += cost.writeNano;
       entry.nano += cost.nano;
       totals.unpricedWebSearch += cost.unpricedWebSearch;
+      for (const gap of r.usageGaps) totals.usageGaps[gap] += 1;
     }
   }
   totals.unpriced = [...unpriced].sort();
@@ -79,7 +86,12 @@ export function sumResponses(rs: Iterable<ResponseEvent>, table: PricingTable): 
 }
 
 export function isComplete(t: CostTotals): boolean {
-  return t.unpricedResponses === 0 && t.missingUsage === 0 && t.unpricedWebSearch === 0;
+  return (
+    t.unpricedResponses === 0 &&
+    t.missingUsage === 0 &&
+    t.unpricedWebSearch === 0 &&
+    USAGE_GAPS.every((gap) => t.usageGaps[gap] === 0)
+  );
 }
 
 export function hitRate(t: TokenCounts): number | null {

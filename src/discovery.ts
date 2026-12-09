@@ -1,6 +1,8 @@
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { errnoCode } from './log.js';
 import { OTHER, SAFE_AGENT_TYPE, SAFE_ID, SAFE_MODEL } from './safe.js';
+import { byString } from './order.js';
 
 export interface SubagentMeta {
   agentType: string | null;
@@ -31,18 +33,16 @@ export interface Discovery {
 }
 
 const TRANSCRIPT_EXT = '.jsonl';
+/** A meta file holds a few short fields; a larger one is not read. */
+const META_MAX_BYTES = 64 * 1024;
 const SUBAGENT_FILE = /^agent-.+\.jsonl$/;
 
 type Entry = { kind: 'dir' | 'file'; size: number; mtimeMs: number } | { kind: 'other' } | { kind: 'absent' };
 
-function errnoCode(error: unknown): unknown {
-  return typeof error === 'object' && error !== null ? (error as { code?: unknown }).code : undefined;
-}
 const isAbsent = (error: unknown): boolean => {
   const code = errnoCode(error);
   return code === 'ENOENT' || code === 'ENOTDIR';
 };
-const byString = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 class Walker {
   unreadable = 0;
@@ -97,31 +97,45 @@ class Walker {
       if (file === null) continue;
       const agentId = name.slice(0, -TRANSCRIPT_EXT.length);
       if (!this.safeId(agentId)) continue;
-      found.push({ ...file, agentId, meta: await readMeta(join(subDir, `${agentId}.meta.json`)) });
+      found.push({ ...file, agentId, meta: await this.meta(join(subDir, `${agentId}.meta.json`)) });
     }
     return found.sort((a, b) => byString(a.agentId, b.agentId));
+  }
+
+  /**
+   * A subagent's meta, or null when it is missing, not a regular file, larger than
+   * META_MAX_BYTES or not a JSON object. A failure other than a missing file counts as unreadable.
+   */
+  async meta(path: string): Promise<SubagentMeta | null> {
+    let text: string;
+    try {
+      const st = await lstat(path);
+      if (!st.isFile() || st.size > META_MAX_BYTES) return null;
+      text = await readFile(path, 'utf8');
+    } catch (error) {
+      if (!isAbsent(error)) this.unreadable++;
+      return null;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+    const raw = parsed as Record<string, unknown>;
+    return {
+      agentType: kept(raw.agentType, SAFE_AGENT_TYPE),
+      model: kept(raw.model, SAFE_MODEL),
+      spawnDepth: isDepth(raw.spawnDepth) ? raw.spawnDepth : null,
+    };
   }
 }
 
 /** A meta string: null when absent or not a string, OTHER when it fails its pattern. */
 const kept = (value: unknown, pattern: RegExp): string | null =>
   typeof value !== 'string' ? null : pattern.test(value) ? value : OTHER;
-
-async function readMeta(path: string): Promise<SubagentMeta | null> {
-  try {
-    if (!(await lstat(path)).isFile()) return null;
-    const parsed: unknown = JSON.parse(await readFile(path, 'utf8'));
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
-    const raw = parsed as Record<string, unknown>;
-    return {
-      agentType: kept(raw.agentType, SAFE_AGENT_TYPE),
-      model: kept(raw.model, SAFE_MODEL),
-      spawnDepth: Number.isInteger(raw.spawnDepth) ? (raw.spawnDepth as number) : null,
-    };
-  } catch {
-    return null;
-  }
-}
+const isDepth = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 
 export async function discover(claudeDir: string): Promise<Discovery> {
   const walker = new Walker();

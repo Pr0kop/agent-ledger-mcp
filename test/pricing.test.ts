@@ -1,22 +1,30 @@
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it } from 'vitest';
 import {
   loadPricing,
   lookupModel,
   mergePricing,
   parsePricing,
   priceResponse,
+  type PricingTable,
 } from '../src/pricing.js';
 import { loadTable, response as r } from './helpers.js';
 
 const seed = loadTable('pricing.json');
+const roots: string[] = [];
+afterAll(() => {
+  for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
 const evalTable = loadTable('eval/pricing.eval.json');
+const noWebPrice: PricingTable = { ...seed, web_search_per_1000: undefined };
 
 describe('pricing table', () => {
-  it('seed table has the exact verified and unverified prices', () => {
-    expect(seed.as_of).toBe('2026-12-03');
+  it('seed table has the exact prices, all verified', () => {
+    expect(seed.as_of).toBe('2026-12-09');
+    expect(seed.source).toBe('https://www.anthropic.com/pricing');
+    expect(seed.web_search_per_1000).toBe(10);
     expect(seed.models['claude-opus-5-5']).toEqual({
       verified: true, input: 4, output: 20, cache_read: 0.2, cache_write_5m: 5, cache_write_1h: 8,
     });
@@ -27,17 +35,20 @@ describe('pricing table', () => {
       verified: true, input: 5, output: 25, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10,
     });
     expect(seed.models['claude-fable-5-2']).toEqual({
-      verified: false, input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16,
+      verified: true, input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16,
     });
+    // Haiku's base and tier prices were checked against Claude Code's recorded costs.
     expect(seed.models['claude-haiku-5-5']).toEqual({
-      verified: false, input: 0.1, output: 0.5,
-      tiers: [{ above_prompt_tokens: 100000, input: 0.5, output: 2.5 }],
+      verified: true, input: 0.1, output: 0.5, cache_read: 0.01, cache_write_5m: 0.125, cache_write_1h: 0.2,
+      tiers: [{ above_prompt_tokens: 100000, input: 0.5, output: 2.5, cache_read: 0.05, cache_write_5m: 0.625, cache_write_1h: 1 }],
     });
     expect(Object.keys(seed.models)).toHaveLength(5);
+    expect(Object.values(seed.models).every((m) => m.verified)).toBe(true);
   });
 
-  it('eval table matches the seed and adds fast prices to opus', () => {
+  it('eval table keeps its frozen prices and adds fast prices to opus', () => {
     expect(evalTable.source).toBe('synthetic eval table');
+    expect(evalTable.web_search_per_1000).toBeUndefined();
     expect(evalTable.models['claude-opus-5-5']?.fast).toEqual({
       input: 24, output: 120, cache_read: 1.2, cache_write_5m: 30, cache_write_1h: 48,
     });
@@ -82,6 +93,7 @@ describe('pricing table', () => {
 
   it('loadPricing ignores a missing override and flags an invalid one', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'al-pricing-'));
+    roots.push(dir);
     expect(await loadPricing(seed, join(dir, 'none.json'))).toEqual({ table: seed, overrideInvalid: false });
 
     const badJson = join(dir, 'bad.json');
@@ -131,10 +143,36 @@ describe('priceResponse', () => {
     expect(priceResponse(r('claude-haiku-5-5', { input: 100000, output: 0 }), seed).nano).toBe(10_000_000);
   });
 
+  it('prices haiku cache categories in both tiers', () => {
+    const all = { input: 1000, output: 1000, cache_read: 40000, cache_write_5m: 8000, cache_write_1h: 4000 };
+    // base: 1000*0.1 + 1000*0.5 + 40000*0.01 + 8000*0.125 + 4000*0.2 = 2800 nano-USD per token unit
+    expect(priceResponse(r('claude-haiku-5-5', all), seed)).toMatchObject({ nano: 2_800_000, writeNano: 1_800_000 });
+    const big = { ...all, cache_read: 140000 };
+    // tier: 1000*0.5 + 1000*2.5 + 140000*0.05 + 8000*0.625 + 4000*1 = 19000
+    expect(priceResponse(r('claude-haiku-5-5', big), seed)).toMatchObject({ nano: 19_000_000, writeNano: 9_000_000 });
+  });
+
+  it('picks the largest of two matching tiers and falls back to the base price for a field the tier omits', () => {
+    const table = parsePricing({
+      as_of: 'x',
+      source: 'y',
+      models: {
+        m: {
+          verified: true, input: 1, output: 2, cache_read: 0.5,
+          tiers: [{ above_prompt_tokens: 200, input: 5 }, { above_prompt_tokens: 100, input: 3, cache_read: 0.7 }],
+        },
+      },
+    });
+    // prompt 150: the 100 tier; input 3 and cache_read 0.7 from the tier, output 2 from the base
+    expect(priceResponse(r('m', { input: 100, output: 10, cache_read: 50 }), table).nano).toBe(100 * 3000 + 10 * 2000 + 50 * 700);
+    // prompt 250: the 200 tier; input 5 from it, cache_read 0.5 and output 2 from the base
+    expect(priceResponse(r('m', { input: 200, output: 10, cache_read: 50 }), table).nano).toBe(200 * 5000 + 10 * 2000 + 50 * 500);
+  });
+
   it('leaves a response unpriced when a used category has no price', () => {
-    const cost = priceResponse(r('claude-haiku-5-5', { input: 1000, cache_read: 5000 }), seed);
+    const cost = priceResponse(r('claude-mystery-9', { input: 1000, cache_read: 5000 }), mergePricing(seed, { models: { 'claude-mystery-9': { input: 1 } } }));
     expect(cost).toMatchObject({
-      nano: null, unpricedKey: 'claude-haiku-5-5', unpricedCategory: 'cache_read', missingUsage: false,
+      nano: null, unpricedKey: 'claude-mystery-9', unpricedCategory: 'cache_read', missingUsage: false,
     });
   });
 
@@ -159,11 +197,23 @@ describe('priceResponse', () => {
   });
 
   it('prices web search when a price exists and reports it otherwise', () => {
-    const withPrice = mergePricing(seed, { web_search_per_1000: 10 });
     const req = r('claude-opus-5-5', { input: 1000, output: 100 }, { webSearchRequests: 3 });
-    expect(priceResponse(req, withPrice)).toMatchObject({ nano: 36_000_000, unpricedWebSearch: 0 });
-    expect(priceResponse(req, seed)).toMatchObject({ nano: 6_000_000, unpricedWebSearch: 3 });
-    const perModel = mergePricing(seed, { models: { 'claude-opus-5-5': { web_search_per_1000: 20 } } });
+    expect(priceResponse(req, seed)).toMatchObject({ nano: 36_000_000, unpricedWebSearch: 0 });
+    expect(priceResponse(req, noWebPrice)).toMatchObject({ nano: 6_000_000, unpricedWebSearch: 3 });
+    const perModel = mergePricing(noWebPrice, { models: { 'claude-opus-5-5': { web_search_per_1000: 20 } } });
     expect(priceResponse(req, perModel).nano).toBe(66_000_000);
+  });
+
+  it('reports no unpriced web search for a response that is unpriced itself', () => {
+    const search = { webSearchRequests: 4 };
+    expect(priceResponse(r('claude-mystery-9', { input: 10 }, search), noWebPrice)).toMatchObject({
+      nano: null, unpricedKey: 'claude-mystery-9', unpricedWebSearch: 0,
+    });
+    expect(priceResponse(r('claude-opus-5-5', { input: 10 }, { ...search, speed: 'fast' }), noWebPrice)).toMatchObject({
+      nano: null, unpricedKey: 'claude-opus-5-5 (fast)', unpricedWebSearch: 0,
+    });
+    expect(priceResponse(r('claude-opus-5-5', null, search), noWebPrice)).toMatchObject({
+      nano: null, missingUsage: true, unpricedWebSearch: 0,
+    });
   });
 });

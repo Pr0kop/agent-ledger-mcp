@@ -285,6 +285,43 @@ describe('discovery', () => {
     expect(ledger.stats.subagentFiles).toBe(3);
   });
 
+  it('skips a meta file over 64 KiB, counts a meta that fails to read as unreadable and keeps only a whole non-negative spawnDepth', async () => {
+    const fixture = await writeFixture(tmp(), {
+      seed: 26,
+      sessions: [
+        {
+          id: SID_A,
+          project: 'alpha',
+          main: [resp()],
+          subagents: ['aa01', 'bb02', 'cc03', 'dd04', 'ee05'].map((id) => ({ id, agentType: 'Explore', model: 'claude-opus-5-5', steps: [resp()] })),
+        },
+      ],
+    });
+    const subDir = join(projectDirOf(fixture.sessions[0]!.mainPath), SID_A, 'subagents');
+    const big = JSON.stringify({ agentType: 'Explore', model: 'claude-opus-5-5', spawnDepth: 1, pad: 'x'.repeat(64 * 1024) });
+    await writeFile(join(subDir, 'agent-aa01.meta.json'), big);
+    fsSpy.failures.set(`readFile ${join(subDir, 'agent-bb02.meta.json')}`, 'EACCES');
+    fsSpy.failures.set(`lstat ${join(subDir, 'agent-cc03.meta.json')}`, 'EIO');
+    await writeFile(join(subDir, 'agent-dd04.meta.json'), JSON.stringify({ agentType: 'Explore', spawnDepth: -1 }));
+    await writeFile(join(subDir, 'agent-ee05.meta.json'), JSON.stringify({ agentType: 'Explore', spawnDepth: 2 ** 60 }));
+
+    fsSpy.paths.length = 0;
+    const d = await discover(fixture.claudeDir);
+    expect(d.unreadable).toBe(2);
+    expect(d.sessions[0]!.subagents.map((s) => [s.agentId, s.meta])).toEqual([
+      ['agent-aa01', null],
+      ['agent-bb02', null],
+      ['agent-cc03', null],
+      ['agent-dd04', { agentType: 'Explore', model: null, spawnDepth: null }],
+      ['agent-ee05', { agentType: 'Explore', model: null, spawnDepth: null }],
+    ]);
+    // The large meta is never opened.
+    expect(fsSpy.paths.filter((p) => p.endsWith('agent-aa01.meta.json'))).toEqual([join(subDir, 'agent-aa01.meta.json')]);
+    // A missing meta is not a failure.
+    await rm(join(subDir, 'agent-dd04.meta.json'));
+    expect((await discover(fixture.claudeDir)).unreadable).toBe(2);
+  });
+
   it('skips and counts a main transcript whose file name is not a safe id', async () => {
     const fixture = await writeFixture(tmp(), { seed: 27, sessions: [{ id: SID_A, project: 'alpha', main: [resp()] }] });
     const mainPath = fixture.sessions[0]!.mainPath;

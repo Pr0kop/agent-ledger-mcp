@@ -1,11 +1,14 @@
 import { homedir } from 'node:os';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { loadConfig } from '../config.js';
-import { createStderrLogger } from '../log.js';
+import { createStderrLogger, isFsError } from '../log.js';
 import { createServer } from '../server.js';
-import { isFsError } from '../tools/register.js';
 
 const logger = createStderrLogger();
+
+// Logging is best effort: when the client closes the server's stderr, writes fail with EPIPE as
+// an error event on process.stderr, which without a listener would end the server.
+process.stderr.on('error', () => undefined);
 
 // Errors outside tool handlers (a client that stops reading stdout gives EPIPE) would otherwise
 // reach Node's default handler, which prints the message and a stack with the install path.

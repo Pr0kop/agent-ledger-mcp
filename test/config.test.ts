@@ -1,5 +1,10 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config.js';
+import { loadPricing } from '../src/pricing.js';
+import { loadTable } from './helpers.js';
 
 describe('loadConfig', () => {
   it('uses defaults under the home directory', () => {
@@ -12,7 +17,66 @@ describe('loadConfig', () => {
       pricingOverridePath: '/h/.config/agent-ledger/pricing.json',
       sessionIdEnv: null,
       cwd: '/w',
+      relativePathsIgnored: 0,
     });
+  });
+
+  it('normalizes absolute directory values, so .. never walks through a folder that does not exist', () => {
+    const c = loadConfig(
+      {
+        AGENT_LEDGER_CLAUDE_DIR: '/x//claude/.',
+        AGENT_LEDGER_CONFIG_DIR: '/x/missing/../cfg/',
+        AGENT_LEDGER_CACHE_DIR: '/x/a/missing/../../cache',
+        AGENT_LEDGER_PRICING: '/x/p/../p.json',
+      },
+      '/w',
+      '/h',
+    );
+    expect(c).toMatchObject({ claudeDir: '/x/claude', configDir: '/x/cfg', cacheDir: '/x/cache' });
+    // The override is a file that is only read: it is used as given, as the file system reads it.
+    expect(c.pricingOverridePath).toBe('/x/p/../p.json');
+    const xdg = loadConfig({ XDG_CONFIG_HOME: '/y/missing/../conf', XDG_CACHE_HOME: '/y/c/..//cache' }, '/w', '/h');
+    expect(xdg).toMatchObject({ configDir: '/y/conf/agent-ledger', cacheDir: '/y/cache/agent-ledger' });
+  });
+
+  it('applies a pricing override named with .. after a symbolic link, as the file system resolves it', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agent-ledger-config-'));
+    try {
+      mkdirSync(join(root, 'real', 'sub'), { recursive: true });
+      symlinkSync(join(root, 'real', 'sub'), join(root, 'link'));
+      writeFileSync(join(root, 'real', 'p.json'), JSON.stringify({ models: { 'claude-opus-5-5': { input: 99 } } }));
+      const c = loadConfig({ AGENT_LEDGER_PRICING: `${root}/link/../p.json` }, '/w', '/h');
+      const { table, overrideInvalid } = await loadPricing(loadTable('pricing.json'), c.pricingOverridePath);
+      expect(overrideInvalid).toBe(false);
+      expect(table.models['claude-opus-5-5']?.input).toBe(99);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a relative value of a path variable as unset and counts it', () => {
+    const relative = loadConfig(
+      {
+        AGENT_LEDGER_CLAUDE_DIR: 'claude',
+        CLAUDE_CONFIG_DIR: '/b',
+        AGENT_LEDGER_CONFIG_DIR: './cfg',
+        XDG_CONFIG_HOME: '/xc',
+        AGENT_LEDGER_CACHE_DIR: 'cache',
+        XDG_CACHE_HOME: 'xk',
+        AGENT_LEDGER_PRICING: 'p.json',
+      },
+      '/w',
+      '/h',
+    );
+    expect(relative).toMatchObject({
+      claudeDir: '/b',
+      configDir: '/xc/agent-ledger',
+      cacheDir: '/h/.cache/agent-ledger',
+      pricingOverridePath: '/xc/agent-ledger/pricing.json',
+      relativePathsIgnored: 5,
+    });
+    expect(loadConfig({ CLAUDE_CONFIG_DIR: '~/claude' }, '/w', '/h')).toMatchObject({ claudeDir: '/h/.claude', relativePathsIgnored: 1 });
+    expect(loadConfig({ AGENT_LEDGER_CLAUDE_DIR: '' }, '/w', '/h').relativePathsIgnored).toBe(0);
   });
 
   it('prefers AGENT_LEDGER_CLAUDE_DIR over CLAUDE_CONFIG_DIR over ~/.claude', () => {

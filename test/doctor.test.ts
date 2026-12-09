@@ -1,8 +1,9 @@
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { writeFixture, type FixtureResult, type FixtureSpec, type SessionSpec } from '../eval/generator.js';
+import { CACHE_FILE } from '../src/cache.js';
 import { createFingerprinter } from '../src/fingerprint.js';
 import { buildDoctorReport, formatDoctor, KNOWN_RECORD_PREFIXES, KNOWN_RECORD_TYPES, runCli, type CliIo } from '../src/doctor.js';
 import { createMemoryLogger } from '../src/log.js';
@@ -13,6 +14,7 @@ import { loadTable } from './helpers.js';
 
 const seed = loadTable('pricing.json');
 const roots: string[] = [];
+const TIER_NOTE_NONE = 'tiered: base prices used; 0 responses above a tier threshold; ratio with their tier surcharge 1';
 
 async function tmp(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'agent-ledger-doctor-'));
@@ -54,7 +56,8 @@ const driftFixture: FixtureSpec = {
       main: [opus(2000)],
       costState: {
         totalCostUSD: 0.01,
-        modelUsage: { 'claude-haiku-5-5': { inputTokens: 100, cacheReadInputTokens: 50, costUSD: 0.01 } },
+        // 100 * 0.1 + 50 * 0.01 = 10.5 USD per million tokens at the base tier
+        modelUsage: { 'claude-haiku-5-5': { inputTokens: 100, cacheReadInputTokens: 50, costUSD: 0.0000105 } },
       },
     },
     {
@@ -155,7 +158,7 @@ describe('buildDoctorReport', () => {
       coverage_max: 1,
     });
     expect(report.price_check).toEqual([
-      { model: 'claude-haiku-5-5', known: true, verified: false, sessions: 1, ratio: null, note: 'missing price for cache_read' },
+      { model: 'claude-haiku-5-5', known: true, verified: true, sessions: 1, ratio: 1, note: TIER_NOTE_NONE },
       { model: 'claude-opus-5-5', known: true, verified: true, sessions: 1, ratio: 1, note: null },
     ]);
   });
@@ -168,7 +171,7 @@ describe('buildDoctorReport', () => {
     expect(lines).toContain('unknown_usage_key brand_new_tokens 1');
     expect(lines).toContain('coverage_median 0.9');
     expect(lines).toContain('unpriced_in_transcripts claude-mystery-9 1');
-    expect(lines.some((l) => l.startsWith('price_check claude-haiku-5-5 ') && l.includes('missing price for cache_read'))).toBe(true);
+    expect(lines).toContain(`price_check claude-haiku-5-5 known=true verified=true sessions=1 ratio=1 note=${TIER_NOTE_NONE}`);
   });
 });
 
@@ -182,6 +185,7 @@ describe('price_check edge cases', () => {
       'plain-m': { verified: true, input: 2, output: 2 },
       'cw-m': { verified: true, input: 1, output: 1, cache_write_5m: 2.5 },
       'sp-m': { verified: true, input: 1, output: 1, cache_write_5m: 2, cache_write_1h: 6 },
+      'sp1-m': { verified: true, input: 1, output: 1, cache_write_5m: 2, cache_write_1h: 6 },
       'ws-m': { verified: true, input: 1, output: 1 },
     },
   });
@@ -203,9 +207,65 @@ describe('price_check edge cases', () => {
     const r = buildDoctorReport(await ledgerOf(fixture), table);
     expect(r.price_check).toEqual([
       { model: 'plain-m', known: true, verified: true, sessions: 1, ratio: null, note: 'no reported cost' },
-      { model: 'tier-m', known: true, verified: true, sessions: 2, ratio: 1, note: 'tiered: base prices used' },
+      { model: 'tier-m', known: true, verified: true, sessions: 2, ratio: 1, note: TIER_NOTE_NONE },
       { model: 'zzz-unknown', known: false, verified: null, sessions: 1, ratio: null, note: 'unknown model' },
     ]);
+  });
+
+  it('adds the tier surcharge of transcript responses above a threshold as a second ratio', async () => {
+    const tiers = parsePricing({
+      as_of: '2026-12-01',
+      source: 'test',
+      models: {
+        'tt-m': {
+          verified: true, input: 1, output: 2, cache_read: 0.1,
+          tiers: [
+            { above_prompt_tokens: 100, input: 2, output: 4 },
+            { above_prompt_tokens: 1000, input: 3, output: 6, cache_read: 0.3 },
+          ],
+        },
+        'plain-m': { verified: true, input: 2, output: 2 },
+      },
+    });
+    const tt = (input: number, extra: { cache_read?: number; speed?: string; model?: string } = {}): SessionSpec['main'][number] => ({
+      response: {
+        model: extra.model ?? 'tt-m',
+        usage: { input, output: 10, ...(extra.cache_read === undefined ? {} : { cache_read: extra.cache_read }) },
+        ...(extra.speed === undefined ? {} : { speed: extra.speed }),
+      },
+    });
+    const root = await tmp();
+    const fixture = await writeFixture(root, {
+      seed: 1208,
+      sessions: [
+        {
+          // Base tier 50 + 20 = 70; first tier 1000 + 40 = 1040 (base 520); second tier, 3000 prompt
+          // tokens, 6000 + 60 + 300 = 6360 (base 2120). Cost-state reports the tiered total, 7470 per
+          // million: base prices give 2710 of it, and the surcharges 520 + 4240 make up the rest. The
+          // fast response is not tiered, so it is not counted (cost-state leaves it out here).
+          main: [tt(50), tt(500, { model: 'tt-m-20261201' }), tt(2000, { cache_read: 1000 }), tt(5000, { speed: 'fast' })],
+          costState: {
+            totalCostUSD: 0.00747,
+            modelUsage: { 'tt-m': { inputTokens: 2550, outputTokens: 30, cacheReadInputTokens: 1000, costUSD: 0.00747 } },
+          },
+        },
+        // Above a threshold, but in a session without cost-state, or whose cost-state does not name tt-m.
+        { main: [tt(5000)] },
+        {
+          main: [tt(5000), { response: { model: 'plain-m', usage: { input: 10, output: 0 } } }],
+          costState: { totalCostUSD: 0.00002, modelUsage: { 'plain-m': { inputTokens: 10, costUSD: 0.00002 } } },
+        },
+      ],
+    });
+    const r = buildDoctorReport(await ledgerOf(fixture), tiers);
+    const note =
+      'tiered: base prices used; 2 responses above a tier threshold; ratio with their tier surcharge 1; ' +
+      'transcripts show 1 non-standard speed responses';
+    expect(r.price_check).toEqual([
+      { model: 'plain-m', known: true, verified: true, sessions: 1, ratio: 1, note: null },
+      { model: 'tt-m', known: true, verified: true, sessions: 1, ratio: 0.3628, note },
+    ]);
+    expect(formatDoctor(r).split('\n')).toContain(`price_check tt-m known=true verified=true sessions=1 ratio=0.3628 note=${note}`);
   });
 
   it('prices cache creation without a split as 5 minute writes', async () => {
@@ -258,19 +318,54 @@ describe('price_check edge cases', () => {
     expect(r.price_check).toEqual([{ model: 'sp-m', known: true, verified: true, sessions: 2, ratio: 1, note: null }]);
   });
 
-  it('prices reported web searches as 0 even when the table has a web search price', async () => {
+  it('treats an entry with only the 5m or only the 1h split field as split', async () => {
+    const root = await tmp();
+    const fixture = await writeFixture(root, { seed: 1207, sessions: [{ main: [opus(10)] }] });
+    // 1000 tokens of cache creation each, of which the split names 400 (5m) or 600 (1h): a
+    // split-less reading would price all 1000 as 5 minute writes (0.002) and give a ratio of 2.5 or 0.56.
+    const entry = (extra: Record<string, number>, costUSD: number) => ({
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadInputTokens: 0,
+      cacheCreationInputTokens: 1000,
+      webSearchRequests: 0,
+      costUSD,
+      ...extra,
+    });
+    const line = {
+      type: 'cost-state',
+      totalCostUSD: 1,
+      modelUsage: {
+        'sp-m': entry({ cacheCreationEphemeral5mInputTokens: 400 }, 0.0008),
+        'sp1-m': entry({ cacheCreationEphemeral1hInputTokens: 600 }, 0.0036),
+      },
+    };
+    await appendFile(fixture.sessions[0]!.mainPath, `${JSON.stringify(line)}\n`);
+    const r = buildDoctorReport(await ledgerOf(fixture), table);
+    expect(r.price_check).toEqual([
+      { model: 'sp-m', known: true, verified: true, sessions: 1, ratio: 1, note: null },
+      { model: 'sp1-m', known: true, verified: true, sessions: 1, ratio: 1, note: null },
+    ]);
+  });
+
+  it('prices the web searches of cost-state, and notes a missing web search price', async () => {
     const root = await tmp();
     const fixture = await writeFixture(root, {
       seed: 1207,
       sessions: [
         {
           main: [opus(10)],
-          costState: { totalCostUSD: 1, modelUsage: { 'ws-m': { inputTokens: 1000, webSearchRequests: 5, costUSD: 0.001 } } },
+          // 1000 input tokens at 1 USD per million plus 100 searches at 10 USD per 1000
+          costState: { totalCostUSD: 1, modelUsage: { 'ws-m': { inputTokens: 1000, webSearchRequests: 100, costUSD: 1.001 } } },
         },
       ],
     });
     const r = buildDoctorReport(await ledgerOf(fixture), table);
     expect(r.price_check).toEqual([{ model: 'ws-m', known: true, verified: true, sessions: 1, ratio: 1, note: null }]);
+    const unpriced = buildDoctorReport(await ledgerOf(fixture), { ...table, web_search_per_1000: undefined });
+    expect(unpriced.price_check).toEqual([
+      { model: 'ws-m', known: true, verified: true, sessions: 1, ratio: null, note: 'missing price for web search' },
+    ]);
   });
 
   it('counts with_cost_state only for sessions with a positive cost-state total', async () => {
@@ -388,16 +483,90 @@ describe('subagents and drift in every transcript', () => {
   });
 });
 
+describe('usage gaps, iteration types and price check notes', () => {
+  let r: ReturnType<typeof buildDoctorReport>;
+
+  beforeAll(async () => {
+    const root = await tmp();
+    const fixture = await writeFixture(root, {
+      seed: 1210,
+      sessions: [
+        {
+          id: 'sessG',
+          main: [opus(1000), { unknown: 'api-request-route' }],
+          costState: {
+            totalCostUSD: 0.01,
+            modelUsage: { 'claude-opus-5-5': { inputTokens: 2500, costUSD: 0.01 }, 'claude-sonnet-5-5': { inputTokens: 5000, costUSD: 0.01 } },
+          },
+        },
+      ],
+    });
+    const base = {
+      input_tokens: 500,
+      output_tokens: 0,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+      cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0 },
+    };
+    const line = (id: string, model: string, usage: Record<string, unknown>): string =>
+      JSON.stringify({ type: 'assistant', timestamp: '2026-11-01T14:00:00.000Z', message: { id, model, content: [], usage } });
+    const msg = { type: 'message', ...base };
+    const lines = [
+      line('msg_g1', 'claude-opus-5-5', { ...base, iterations: [{ type: 'compaction', input_tokens: 9 }, msg], inference_geo: 'us' }),
+      line('msg_g2', 'claude-opus-5-5-20261115', { ...base, iterations: [{ ...msg, input_tokens: 7 }], inference_geo: 'global' }),
+      line('msg_g3', 'claude-opus-5-5', { ...base, speed: 'fast', iterations: [msg], inference_geo: 'global' }),
+      line('msg_g4', 'claude-sonnet-5-5', { ...base, cache_creation: { ...base.cache_creation, ephemeral_24h_input_tokens: 3 } }),
+      line('msg_g5', 'claude-haiku-5-5', { ...base, input_tokens: 1.5 }),
+    ];
+    await appendFile(fixture.sessions[0]!.mainPath, `${lines.join('\n')}\n`);
+    r = buildDoctorReport(await ledgerOf(fixture), seed);
+  });
+
+  it('counts usage gaps per model and iteration entry types', () => {
+    expect(r.usage_incomplete).toEqual({
+      'claude-opus-5-5': { iterations_multi: 1, iterations_other_type: 1, geo_non_global: 1 },
+      'claude-opus-5-5-20261115': { iterations_mismatch: 1 },
+      'claude-sonnet-5-5': { cache_tier_unknown: 1 },
+      'claude-haiku-5-5': { usage_count_invalid: 1 },
+    });
+    expect(r.missing_fields).toMatchObject({ 'usage.input_tokens': 1 });
+    // The generated response and msg_g3 carry one message entry each.
+    expect(r.iteration_types).toEqual({ compaction: 1, message: 4 });
+    expect(r.unknown_record_types).toEqual({});
+  });
+
+  it('notes non-standard speed and non-global geo responses on the price check of their model', () => {
+    expect(r.price_check).toEqual([
+      {
+        model: 'claude-opus-5-5', known: true, verified: true, sessions: 1, ratio: 1,
+        note: 'transcripts show 1 non-standard speed responses; transcripts show 1 non-global geo responses',
+      },
+      { model: 'claude-sonnet-5-5', known: true, verified: true, sessions: 1, ratio: 1, note: null },
+    ]);
+  });
+
+  it('prints the counters one per line', () => {
+    const lines = formatDoctor(r).split('\n');
+    expect(lines).toContain('iteration_type compaction 1');
+    expect(lines).toContain('usage_incomplete claude-opus-5-5 iterations_multi 1');
+    expect(lines).toContain('usage_incomplete claude-opus-5-5-20261115 iterations_mismatch 1');
+    expect(lines).toContain('usage_incomplete claude-sonnet-5-5 cache_tier_unknown 1');
+    expect(lines).toContain('usage_incomplete claude-haiku-5-5 usage_count_invalid 1');
+    expect(lines).toContain('record_type api-request-route 1');
+    expect(lines.some((l) => l.startsWith('unknown_record_type'))).toBe(false);
+  });
+});
+
 describe('record type lists', () => {
-  it('KNOWN_RECORD_TYPES holds the 28 expected entries and the file-history- prefix', () => {
+  it('KNOWN_RECORD_TYPES holds the 29 expected entries and the file-history- prefix', () => {
     expect(KNOWN_RECORD_TYPES).toEqual([
       'assistant', 'user', 'system', 'cost-state', 'ai-title', 'attachment', 'api-request', 'api-request-blob',
-      'api-request-shape', 'mode', 'permission-mode', 'last-prompt', 'session-owner', 'atis-latch',
+      'api-request-shape', 'api-request-route', 'mode', 'permission-mode', 'last-prompt', 'session-owner', 'atis-latch',
       'queue-operation', 'tools-used', 'data-flow-records', 'data-flow-incomplete', 'pr-link', 'agent-name',
       'frame-link', 'fork-context-ref', 'derived-from', 'continued-in', 'artifact-comment-monitor',
       'artifact-autoreact-ledger', 'file-history-snapshot', 'file-history-delta',
     ]);
-    expect(KNOWN_RECORD_TYPES).toHaveLength(28);
+    expect(KNOWN_RECORD_TYPES).toHaveLength(29);
     expect(KNOWN_RECORD_PREFIXES).toEqual(['file-history-']);
   });
 });
@@ -435,6 +604,30 @@ describe('runCli', () => {
     expect(text).not.toContain('proj-a');
   });
 
+  it('a doctor run on an empty or missing projects dir keeps the cache entries of another Claude dir', async () => {
+    const { io, root } = await setup();
+    const cacheFile = join(root, 'cache', 'summaries-v1.json');
+    const entries = async (): Promise<number> =>
+      Object.keys((JSON.parse(await readFile(cacheFile, 'utf8')) as { entries: object }).entries).length;
+    expect(await runCli(['doctor'], io)).toBe(0);
+    const before = await entries();
+    expect(before).toBeGreaterThan(0);
+    const empty = join(root, 'empty-claude');
+    await mkdir(join(empty, 'projects'), { recursive: true });
+    expect(await runCli(['doctor'], { ...io, env: { ...io.env, AGENT_LEDGER_CLAUDE_DIR: empty } })).toBe(0);
+    expect(await entries()).toBe(before);
+    expect(await runCli(['doctor'], { ...io, env: { ...io.env, AGENT_LEDGER_CLAUDE_DIR: join(root, 'no-such-dir') } })).toBe(0);
+    expect(await entries()).toBe(before);
+  });
+
+  it('logs how many path variables were relative and ignored, without their values', async () => {
+    const { io, err } = await setup();
+    const relative: CliIo = { ...io, env: { ...io.env, XDG_CACHE_HOME: 'rel-cache-secret', AGENT_LEDGER_PRICING: 'p.json' } };
+    expect(await runCli(['doctor'], relative)).toBe(0);
+    expect(err).toContain('agent-ledger relative_path_ignored {"count":2}\n');
+    expect(err.join('')).not.toContain('secret');
+  });
+
   it('doctor --json prints the report', async () => {
     const { io, out, fixture } = await setup();
     expect(await runCli(['doctor', '--json'], io)).toBe(0);
@@ -453,17 +646,58 @@ describe('runCli', () => {
     expect(await runCli(['--help'], io)).toBe(0);
     const text = out.join('');
     expect(text.split('Usage: node dist/cli.js doctor [--json]').length - 1).toBe(2);
-    expect(text).toContain('AGENT_LEDGER_CLAUDE_DIR');
+    expect(text).toContain('reads AGENT_LEDGER_CLAUDE_DIR, else CLAUDE_CONFIG_DIR, else ~/.claude.');
     expect(err).toEqual([]);
   });
 
   it('unknown commands print usage to err and exit 2', async () => {
     const { io, out, err } = await setup();
     expect(await runCli(['bogus'], io)).toBe(2);
-    const bad = [['doctor', '--bogus'], ['doctor', '--json', 'x'], ['--json'], ['doctor', '--help']];
+    const bad = [['doctor', '--bogus'], ['doctor', '--json', 'x'], ['doctor', 'x', '--json'], ['--json'], ['doctor', '--help']];
     for (const argv of bad) expect(await runCli(argv, io)).toBe(2);
     expect(out).toEqual([]);
-    expect(err.join('').split('Usage: node dist/cli.js doctor [--json]').length - 1).toBe(5);
+    expect(err.join('').split('Usage: node dist/cli.js doctor [--json]').length - 1).toBe(6);
+  });
+
+  // Root ignores file modes, so the dir would not be read-only for it.
+  it.skipIf(process.getuid?.() === 0)('runs with a config dir it cannot write that holds a valid salt, and uses that salt', async () => {
+    const { io, out, root } = await setup();
+    const dir = join(root, 'ro-config');
+    await mkdir(dir);
+    const salt = Buffer.alloc(32, 0xcd);
+    await writeFile(join(dir, 'salt'), `${salt.toString('hex')}\n`, { mode: 0o600 });
+    await chmod(dir, 0o500);
+    try {
+      expect(await runCli(['doctor'], { ...io, env: { ...io.env, AGENT_LEDGER_CONFIG_DIR: dir } })).toBe(0);
+      expect(out.join('').split('\n')).toContain('malformed 2');
+      const cache = JSON.parse(await readFile(join(root, 'cache', CACHE_FILE), 'utf8')) as { salt_id: string };
+      expect(cache.salt_id).toBe(createFingerprinter(salt).saltId);
+      // Nothing was written to the dir and its mode was not changed.
+      expect((await stat(dir)).mode & 0o777).toBe(0o500);
+      expect(await readdir(dir)).toEqual(['salt']);
+    } finally {
+      await chmod(dir, 0o700);
+    }
+  });
+
+  it('creates config and cache dirs named with .. without touching any existing directory', async () => {
+    const { io, root } = await setup();
+    const base = join(root, 'modes');
+    await mkdir(join(base, 'a'), { recursive: true });
+    await chmod(base, 0o755);
+    await chmod(join(base, 'a'), 0o755);
+    const env = {
+      ...io.env,
+      AGENT_LEDGER_CONFIG_DIR: `${base}/missing/../cfg`,
+      AGENT_LEDGER_CACHE_DIR: `${base}/a/missing/../../cache`,
+    };
+    expect(await runCli(['doctor'], { ...io, env })).toBe(0);
+    expect((await stat(base)).mode & 0o777).toBe(0o755);
+    expect((await stat(join(base, 'a'))).mode & 0o777).toBe(0o755);
+    expect((await readdir(base)).sort()).toEqual(['a', 'cache', 'cfg']);
+    expect(await readdir(join(base, 'a'))).toEqual([]);
+    expect(await readdir(join(base, 'cfg'))).toEqual(['salt']);
+    expect(await readdir(join(base, 'cache'))).toEqual([CACHE_FILE]);
   });
 
   it('a failure prints only its kind and never a path', async () => {

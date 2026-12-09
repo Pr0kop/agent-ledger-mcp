@@ -5,15 +5,22 @@ import type { Config } from '../config.js';
 import { COST_BASIS } from '../cost.js';
 import { createTitleReader } from '../labels.js';
 import type { LedgerProvider, Session } from '../ledger.js';
-import type { Logger } from '../log.js';
+import { isFsError, type Logger } from '../log.js';
 import type { TranscriptAdapter } from '../parser/adapter.js';
 import type { ReportContext } from '../report/common.js';
-import { buildCompare, CompareSchema } from '../report/compare.js';
+import { W } from '../report/common.js';
+import { buildCompare, CompareSchema, type CompareResult } from '../report/compare.js';
 import { buildDetectLoops, DetectLoopsSchema, type DetectLoopsResult } from '../report/detect-loops.js';
 import { buildListSessions, E_DATE, ListSessionsSchema, type ListSessionsResult } from '../report/list-sessions.js';
-import { buildSessionCost, SessionCostSchema } from '../report/session-cost.js';
+import {
+  buildSessionCost,
+  SESSION_COST_LIMITS,
+  SessionCostSchema,
+  type SessionCostLimits,
+  type SessionCostResult,
+} from '../report/session-cost.js';
 import { resolveSession, type Resolved } from '../resolve.js';
-import { decodeCursor, E_CURSOR, E_INTERNAL, encodeCursor, fail, fitPage, ok, queryKey } from './result.js';
+import { decodeCursor, E_CURSOR, E_INTERNAL, encodeCursor, fail, fitPage, ok, queryKey, shortenToFit } from './result.js';
 
 export const TOOL_NAMES = ['list_sessions', 'session_cost', 'detect_loops', 'compare_sessions'] as const;
 
@@ -100,9 +107,56 @@ const compareShape = { a_session_ids: idList('a_session_ids'), b_session_ids: id
 
 type Args<S extends z.ZodRawShape> = z.output<z.ZodObject<S>>;
 
-/** True for errors carrying a string errno code, such as EACCES or ENOENT. */
-export function isFsError(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string';
+/**
+ * Keeps a session_cost result within the size cap: lists fewer subagents (they move to
+ * subagents_other), down to none, and then fewer top tools, one per try. `build` makes a new result.
+ */
+export function fitSessionCost(build: (limits?: SessionCostLimits) => SessionCostResult): SessionCostResult {
+  const whole = build();
+  const subagents = Math.min(whole.subagents.length, SESSION_COST_LIMITS.subagents);
+  const tools = Math.min(whole.top_tools.length, SESSION_COST_LIMITS.tools);
+  return shortenToFit(
+    (cut) =>
+      cut === 0 ? whole : build({ subagents: Math.max(0, subagents - cut), tools: tools - Math.max(0, cut - subagents) }),
+    subagents + tools,
+    (cut) => W.shortened.session_cost(subagents > 0, cut > subagents),
+  );
+}
+
+/**
+ * Keeps a compare_sessions result within the size cap: lists fewer session ids, one per try, taken
+ * from the end of the side that lists more; `sessions` keeps each side's count. `whole` is not changed.
+ */
+export function fitCompare(whole: CompareResult): CompareResult {
+  const a = whole.a.session_ids.length;
+  const b = whole.b.session_ids.length;
+  // How many ids each side keeps after `cut` removals, always from the side that still lists more (a first on a tie).
+  const kept = (cut: number): [number, number] => {
+    let keepA = a;
+    let keepB = b;
+    for (let i = 0; i < cut; i += 1) {
+      if (keepA >= keepB) keepA -= 1;
+      else keepB -= 1;
+    }
+    return [keepA, keepB];
+  };
+  return shortenToFit(
+    (cut) => {
+      if (cut === 0) return whole;
+      const [keepA, keepB] = kept(cut);
+      return {
+        ...whole,
+        a: { ...whole.a, session_ids: whole.a.session_ids.slice(0, keepA) },
+        b: { ...whole.b, session_ids: whole.b.session_ids.slice(0, keepB) },
+        warnings: [...whole.warnings],
+      };
+    },
+    a + b,
+    (cut) => {
+      const [keepA, keepB] = kept(cut);
+      return W.shortened.compare_sessions(keepA < a, keepB < b);
+    },
+  );
 }
 
 /**
@@ -190,7 +244,17 @@ export function registerTools(server: McpServer, d: ToolDeps): void {
       if (!r.ok) return fail(r.error);
       const title = withTitles ? await readTitle(r.session.main) : null;
       return ok(
-        buildSessionCost(r.session, { includeSubagents: args.include_subagents }, d.ctx, { resolved: r.resolved, title }),
+        fitSessionCost((limits) => {
+          const result = buildSessionCost(
+            r.session,
+            { includeSubagents: args.include_subagents },
+            d.ctx,
+            { resolved: r.resolved, title },
+            limits,
+          );
+          result.warnings.push(...r.warnings);
+          return result;
+        }),
       );
     }),
   );
@@ -223,9 +287,10 @@ export function registerTools(server: McpServer, d: ToolDeps): void {
       const whole = buildDetectLoops(
         r.session,
         { minRepeats: args.min_repeats, window: args.window, includeSubagents: args.include_subagents },
-        d.ctx.pricing,
+        d.ctx,
         r.resolved,
       );
+      whole.warnings.push(...r.warnings);
       return ok(
         fitPage(
           whole.findings,
@@ -254,6 +319,7 @@ export function registerTools(server: McpServer, d: ToolDeps): void {
       const ledger = await d.ledger.get();
       const resolved: Resolved[] = [];
       const seenResolved = new Set<string>();
+      const resolveWarnings = new Set<string>();
       const sides: Session[][] = [];
       // Every id is resolved first; duplicates within a side are dropped before the overlap check.
       for (const inputs of [args.a_session_ids, args.b_session_ids]) {
@@ -261,6 +327,7 @@ export function registerTools(server: McpServer, d: ToolDeps): void {
         for (const input of inputs) {
           const r = resolveSession(ledger, input, ids);
           if (!r.ok) return fail(r.error);
+          for (const w of r.warnings) resolveWarnings.add(w);
           if (!unique.has(r.session.id)) unique.set(r.session.id, r.session);
           if (r.resolved !== null) {
             const id = `${r.resolved.method}\u0000${r.resolved.session_id}`;
@@ -278,7 +345,9 @@ export function registerTools(server: McpServer, d: ToolDeps): void {
       if (both !== undefined) {
         return fail(`Session ${both.id} is in both a_session_ids and b_session_ids: each session can be on one side only.`);
       }
-      return ok(buildCompare(a, b, d.ctx, resolved));
+      const result = buildCompare(a, b, d.ctx, resolved);
+      result.warnings.push(...resolveWarnings);
+      return ok(fitCompare(result));
     }),
   );
 }

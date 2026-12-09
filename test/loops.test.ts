@@ -4,11 +4,11 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { writeFixture, type FixtureSpec, type ToolSpec } from '../eval/generator.js';
 import { createFingerprinter } from '../src/fingerprint.js';
-import { createMemoryStore, loadLedger, type Session, type Transcript } from '../src/ledger.js';
+import { createMemoryStore, loadLedger, type Session } from '../src/ledger.js';
 import { createMemoryLogger } from '../src/log.js';
 import { claudeCodeAdapter } from '../src/parser/claude-code.js';
 import { callSequence, detectLoops, sessionFindings, type CallRecord } from '../src/loops.js';
-import { response as makeResponse, loadTable } from './helpers.js';
+import { response as makeResponse, loadTable, transcript } from './helpers.js';
 
 const table = loadTable('pricing.json');
 const roots: string[] = [];
@@ -20,7 +20,7 @@ const OPTS = { minRepeats: 3, window: 15 };
 const SHARE = 1_400_000;
 
 function call(pos: number, o: Partial<CallRecord> = {}): CallRecord {
-  return { pos, name: 'Read', fp: 'fp-a', isError: false, errorFp: null, costShareNano: SHARE, unpricedKey: null, ...o };
+  return { pos, name: 'Read', fp: 'fp-a', isError: false, errorFp: null, costShareNano: SHARE, costComplete: true, unpricedKey: null, ...o };
 }
 /** Fills positions 0..max with distinct filler calls, then overrides the given ones. */
 function seq(max: number, at: Record<number, Partial<CallRecord>>): CallRecord[] {
@@ -121,14 +121,24 @@ describe('detectLoops', () => {
   });
 
   it('marks wasted cost incomplete for unpriced calls', () => {
-    const f = detectLoops(same([0, 1, 2], { costShareNano: SHARE }).map((c) => (c.pos === 2 ? { ...c, costShareNano: null } : c)), OPTS, 'main');
+    const f = detectLoops(
+      same([0, 1, 2], { costShareNano: SHARE }).map((c) => (c.pos === 2 ? { ...c, costShareNano: null, costComplete: false } : c)),
+      OPTS,
+      'main',
+    );
     expect(f[0]).toMatchObject({ wastedNano: SHARE, wastedComplete: false });
   });
 
+  it('adds a lower-bound share to the wasted cost and marks it incomplete', () => {
+    const f = detectLoops(same([0, 1, 2]).map((c) => (c.pos === 2 ? { ...c, costComplete: false } : c)), OPTS, 'main');
+    expect(f[0]).toMatchObject({ wastedNano: 2 * SHARE, wastedComplete: false });
+  });
+
   it('collects the unpriced keys of the calls after the first', () => {
-    const later = same([0, 1, 2]).map((c) => (c.pos > 0 ? { ...c, costShareNano: null, unpricedKey: 'claude-mystery-9' } : c));
+    const unpriced = { costShareNano: null, costComplete: false, unpricedKey: 'claude-mystery-9' };
+    const later = same([0, 1, 2]).map((c) => (c.pos > 0 ? { ...c, ...unpriced } : c));
     expect(detectLoops(later, OPTS, 'main')[0]).toMatchObject({ unpriced: ['claude-mystery-9'], wastedComplete: false });
-    const first = same([0, 1, 2]).map((c) => (c.pos === 0 ? { ...c, costShareNano: null, unpricedKey: 'claude-mystery-9' } : c));
+    const first = same([0, 1, 2]).map((c) => (c.pos === 0 ? { ...c, ...unpriced } : c));
     expect(detectLoops(first, OPTS, 'main')[0]).toMatchObject({ unpriced: [], wastedComplete: true });
   });
 });
@@ -167,12 +177,33 @@ describe('callSequence and sessionFindings', () => {
     expect(calls.map((c) => [c.pos, c.name, c.costShareNano])).toEqual([[0, 'Read', 700_000], [1, 'Grep', 700_000]]);
   });
 
+  it('callSequence leaves out a share with unpriced web search and flags a usage gap', () => {
+    const call = { toolUseId: 't1', name: 'Read', fingerprint: 'f' };
+    const noWebPrice = { ...table, web_search_per_1000: undefined };
+    const t = transcript([
+      makeResponse('claude-opus-5-5', { input: 100, output: 50 }, { toolCalls: [call] }),
+      makeResponse('claude-opus-5-5', { input: 100, output: 50 }, { toolCalls: [call], webSearchRequests: 2 }),
+      makeResponse('claude-opus-5-5', { input: 100, output: 50 }, { toolCalls: [call], usageGaps: ['geo_non_global'] }),
+    ]);
+    expect(callSequence(t, noWebPrice).map((c) => [c.costShareNano, c.costComplete, c.unpricedKey])).toEqual([
+      [1_400_000, true, null],
+      [null, false, null],
+      [1_400_000, false, null],
+    ]);
+  });
+
+  it('callSequence joins a result only within its own transcript', () => {
+    const call = { toolUseId: 'toolu_same_id', name: 'Bash', fingerprint: 'f' };
+    const failed = [{ toolUseId: 'toolu_same_id', isError: true, errorFingerprint: 'e' }];
+    const withResult = transcript([makeResponse('claude-opus-5-5', { input: 100, output: 50 }, { toolCalls: [call] })], { toolResults: failed });
+    const without = transcript([makeResponse('claude-opus-5-5', { input: 100, output: 50 }, { toolCalls: [call] })], { agentId: 'agent-x1' });
+    expect(callSequence(withResult, table)).toMatchObject([{ isError: true, errorFp: 'e' }]);
+    expect(callSequence(without, table)).toMatchObject([{ isError: false, errorFp: null }]);
+  });
+
   it('a call with an empty tool_use id never matches a result', () => {
     const r = makeResponse('claude-opus-5-5', { input: 100, output: 50 }, { toolCalls: [{ toolUseId: '', name: 'Bash', fingerprint: 'f' }] });
-    const t = {
-      owned: [r],
-      summary: { toolResults: [{ toolUseId: '', isError: true, errorFingerprint: 'x' }] },
-    } as unknown as Transcript;
+    const t = transcript([r], { toolResults: [{ toolUseId: '', isError: true, errorFingerprint: 'x' }] });
     expect(callSequence(t, table)).toMatchObject([{ isError: false, errorFp: null }]);
   });
 

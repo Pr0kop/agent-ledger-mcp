@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { runCli, type CliIo } from '../src/doctor.js';
+import { isFsError } from '../src/log.js';
 import type { ListSessionsResult } from '../src/report/list-sessions.js';
 import { TOOL_NAMES } from '../src/tools/register.js';
 import { E_CURSOR } from '../src/tools/result.js';
@@ -128,12 +129,16 @@ interface Run {
   canaries: Canary[];
   calls: CallOutput[];
   firstList: ListSessionsResult;
+  pages: number;
+  branchRows: number;
+  projectRows: number;
   logs: string[];
   cacheFiles: number;
   cache: string;
   doctorCodes: number[];
   doctorOut: string[];
   doctorErr: string[];
+  doctorHome: string;
   root: string;
   claudeDir: string;
 }
@@ -166,14 +171,15 @@ const otherHaystacks = (run: Run): Haystack[] => [
   ...run.doctorErr.map((text, i) => ({ channel: `doctor err #${i}`, text })),
 ];
 
-/** Every file under dir; an empty result on any fs error, whose message would carry a path. */
+/** Every file under dir; an empty result on a file system error, whose message would carry a path. */
 async function readTree(dir: string): Promise<{ files: number; text: string }> {
   try {
     const entries = await readdir(dir, { recursive: true, withFileTypes: true });
     const files = entries.filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name)).sort();
     const parts = await Promise.all(files.map((f) => readFile(f, 'utf8')));
     return { files: files.length, text: parts.join('\n') };
-  } catch {
+  } catch (error) {
+    if (!isFsError(error)) throw error;
     return { files: 0, text: '' };
   }
 }
@@ -188,25 +194,32 @@ function parseTranscriptCounts(json: string | undefined): { main: unknown; subag
   }
 }
 
-/** Runs the doctor with every agent-ledger dir pointing at the harness dirs and HOME at a temp dir. */
-async function doctor(h: Harness): Promise<{ codes: number[]; out: string[]; err: string[] }> {
+/**
+ * Runs the doctor with every agent-ledger dir pointing at the harness dirs and HOME at a temp dir:
+ * twice on the server's warm cache, then once with an empty cache dir, so it parses every file itself.
+ */
+async function doctor(h: Harness): Promise<{ codes: number[]; out: string[]; err: string[]; home: string }> {
   const home = await mkdtemp(join(tmpdir(), 'agent-ledger-privacy-home-'));
   try {
     const out: string[] = [];
     const err: string[] = [];
-    const io: CliIo = {
+    const io = (cacheDir: string): CliIo => ({
       env: {
         AGENT_LEDGER_CLAUDE_DIR: h.dirs.claudeDir,
         AGENT_LEDGER_CONFIG_DIR: h.dirs.configDir,
-        AGENT_LEDGER_CACHE_DIR: h.dirs.cacheDir,
+        AGENT_LEDGER_CACHE_DIR: cacheDir,
       },
       cwd: home,
       homedir: home,
       out: (s) => out.push(s),
       err: (s) => err.push(s),
-    };
-    const codes = [await runCli(['doctor'], io), await runCli(['doctor', '--json'], io)];
-    return { codes, out, err };
+    });
+    const codes = [
+      await runCli(['doctor'], io(h.dirs.cacheDir)),
+      await runCli(['doctor', '--json'], io(h.dirs.cacheDir)),
+      await runCli(['doctor'], io(join(home, 'cold-cache'))),
+    ];
+    return { codes, out, err, home };
   } finally {
     await rm(home, { recursive: true, force: true });
   }
@@ -237,12 +250,14 @@ async function collect(mode: LabelMode): Promise<Run> {
     const firstList = (await call('list_sessions', {})) as ListSessionsResult;
     for (const sortBy of ['cost', 'start', 'duration']) await call('list_sessions', { sort_by: sortBy });
     let page = (await call('list_sessions', { limit: 1 })) as ListSessionsResult | undefined;
+    let pages = 1;
     for (let guard = 0; page?.next_cursor && guard < 10; guard++) {
       page = (await call('list_sessions', { limit: 1, cursor: page.next_cursor })) as ListSessionsResult | undefined;
+      pages++;
     }
     const firstRow = firstList.rows[0];
-    await call('list_sessions', { branch: firstRow?.branch ?? 'none' });
-    await call('list_sessions', { project: firstRow?.project ?? 'none' });
+    const byBranch = (await call('list_sessions', { branch: firstRow?.branch ?? 'none' })) as ListSessionsResult | undefined;
+    const byProject = (await call('list_sessions', { project: firstRow?.project ?? 'none' })) as ListSessionsResult | undefined;
     await call('list_sessions', { since: '2026-01-01', until: '2027-01-01' });
     for (const id of IDS) {
       await call('session_cost', { session_id: id, include_subagents: true });
@@ -263,12 +278,16 @@ async function collect(mode: LabelMode): Promise<Run> {
       canaries: h.fixture.canaries,
       calls,
       firstList,
+      pages,
+      branchRows: byBranch?.rows.length ?? -1,
+      projectRows: byProject?.rows.length ?? -1,
       logs: [...h.logs],
       cacheFiles: cache.files,
       cache: cache.text,
       doctorCodes: doc.codes,
       doctorOut: doc.out,
       doctorErr: doc.err,
+      doctorHome: doc.home,
       root: h.dirs.root,
       claudeDir: h.dirs.claudeDir,
     };
@@ -295,6 +314,11 @@ describe('privacy canaries', () => {
       expect(r.canaries.filter((c) => c.kind === kind).length, `${kind} canaries planted`).toBeGreaterThan(0);
     }
     expect(new Set(r.calls.map((c) => c.tool))).toEqual(new Set(TOOL_NAMES));
+    // 10 list calls (3 of them pages of one row), 4 calls per session, current, compare and 4 errors.
+    expect(r.calls).toHaveLength(28);
+    expect(r.pages).toBe(3);
+    // The newest session has its own branch, and shares the project canary with the oldest one.
+    expect([r.branchRows, r.projectRows]).toEqual([1, 2]);
     expect(r.calls.map((c) => ({ channel: c.channel, isError: c.isError }))).toEqual(
       r.calls.map((c) => ({ channel: c.channel, isError: c.expectError })),
     );
@@ -321,6 +345,14 @@ describe('privacy canaries', () => {
     const fullText = toolHaystacks(full).map((h) => h.text).join('\n');
     for (const [i, t] of titles.entries()) expect(fullText.includes(t.value), `title #${i} shown in full`).toBe(true);
 
+    // The plain names a fixture sets (not canaries) stay hidden in none as well.
+    const plain: Needle[] = [
+      { label: 'side-branch', value: 'side-branch' },
+      { label: 'beta-proj', value: 'beta-proj' },
+    ];
+    expect(occurrences(plain, toolHaystacks(run('none')))).toEqual([]);
+    expect(occurrences(plain, toolHaystacks(basic)).map((f) => f.needle)).toContain('beta-proj');
+
     const rows = run('none').firstList.rows;
     expect(rows.length).toBe(IDS.length);
     for (const [i, row] of rows.entries()) {
@@ -343,7 +375,15 @@ describe('privacy canaries', () => {
   it('logs and doctor output hold no canary of any kind', () => {
     for (const mode of MODES) {
       const r = run(mode);
-      expect(r.doctorCodes, `${mode}: doctor exit codes`).toEqual([0, 0]);
+      expect(r.doctorCodes, `${mode}: doctor exit codes`).toEqual([0, 0, 0]);
+      expect(r.logs.length, `${mode}: harness logs`).toBeGreaterThan(0);
+      expect(r.logs.some((l) => l.startsWith('agent-ledger ledger_loaded')), `${mode}: ledger_loaded logged`).toBe(true);
+      // The cold run parsed every file: 3 main and 2 subagent transcripts, none from the cache.
+      const cold = (r.doctorOut[2] ?? '').split('\n');
+      expect(cold.includes('main_transcripts 3'), `${mode}: doctor out #2 counts 3 main transcripts`).toBe(true);
+      const loaded = r.doctorErr.filter((l) => l.startsWith('agent-ledger ledger_loaded'));
+      expect(loaded.length, `${mode}: one ledger_loaded per doctor run`).toBe(3);
+      expect(loaded[2]?.includes('"parsed":5,"cache_hits":0'), `${mode}: the cold run parsed all 5 files`).toBe(true);
       // The doctor read the fixture: 3 main and 2 subagent transcripts.
       const lines = (r.doctorOut[0] ?? '').split('\n');
       expect(lines.includes('main_transcripts 3'), `${mode}: doctor out #0 counts 3 main transcripts`).toBe(true);
@@ -362,6 +402,7 @@ describe('privacy canaries', () => {
         { label: 'claude dir', value: r.claudeDir },
         { label: 'moved cwd', value: MOVED_CWD },
         { label: 'moved cwd segment', value: 'moved-workdir' },
+        { label: 'doctor home', value: r.doctorHome },
       ];
       expect(occurrences(needles, [...toolHaystacks(r), ...otherHaystacks(r)])).toEqual([]);
     }

@@ -27,6 +27,7 @@ export async function createServer(deps: ServerDeps): Promise<McpServer> {
   const { config } = deps;
   const logger = deps.logger ?? createStderrLogger();
   const adapter = deps.adapter ?? claudeCodeAdapter;
+  if (config.relativePathsIgnored > 0) logger.event('relative_path_ignored', { count: config.relativePathsIgnored });
   const fp = createFingerprinter(await loadOrCreateSalt(config.configDir, logger));
   const pricing = await loadPricing(deps.pricingBase ?? parsePricing(seedPricing), config.pricingOverridePath);
   if (pricing.overrideInvalid) logger.event('pricing_override_invalid');

@@ -10,140 +10,30 @@ import { homedir } from "node:os";
 
 // pricing.json
 var pricing_default = {
-  as_of: "2026-12-03",
+  as_of: "2026-12-09",
   source: "https://www.anthropic.com/pricing",
+  web_search_per_1000: 10,
   models: {
     "claude-opus-5-5": { verified: true, input: 4, output: 20, cache_read: 0.2, cache_write_5m: 5, cache_write_1h: 8 },
     "claude-sonnet-5-5": { verified: true, input: 2, output: 10, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4 },
     "claude-opus-4-8": { verified: true, input: 5, output: 25, cache_read: 0.5, cache_write_5m: 6.25, cache_write_1h: 10 },
-    "claude-fable-5-2": { verified: false, input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16 },
+    "claude-fable-5-2": { verified: true, input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16 },
     "claude-haiku-5-5": {
-      verified: false,
+      verified: true,
       input: 0.1,
       output: 0.5,
-      tiers: [{ above_prompt_tokens: 1e5, input: 0.5, output: 2.5 }]
+      cache_read: 0.01,
+      cache_write_5m: 0.125,
+      cache_write_1h: 0.2,
+      tiers: [{ above_prompt_tokens: 1e5, input: 0.5, output: 2.5, cache_read: 0.05, cache_write_5m: 0.625, cache_write_1h: 1 }]
     }
   }
 };
 
 // src/cache.ts
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-var CACHE_FILE = "summaries-v1.json";
-var FORMAT = 1;
-function isRecord(value) {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-var SUMMARY_ARRAYS = ["responses", "toolResults", "humanTurns", "turnDurationsMs", "compactions"];
-function isSummary(value) {
-  return isRecord(value) && value.v === 1 && SUMMARY_ARRAYS.every((key) => Array.isArray(value[key])) && isRecord(value.stats);
-}
-function isEntry(value) {
-  return isRecord(value) && typeof value.size === "number" && Number.isFinite(value.size) && typeof value.mtimeMs === "number" && Number.isFinite(value.mtimeMs) && isSummary(value.summary);
-}
-async function readEntries(file2, saltId, parser, logger) {
-  let text2;
-  try {
-    text2 = await readFile(file2, "utf8");
-  } catch {
-    return /* @__PURE__ */ new Map();
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(text2);
-  } catch {
-    parsed = null;
-  }
-  if (!isRecord(parsed) || parsed.format !== FORMAT || parsed.salt_id !== saltId || parsed.parser !== parser || !isRecord(parsed.entries)) {
-    logger.event("cache_reset");
-    return /* @__PURE__ */ new Map();
-  }
-  const entries = /* @__PURE__ */ new Map();
-  for (const [key, entry] of Object.entries(parsed.entries)) {
-    if (isEntry(entry)) entries.set(key, entry);
-  }
-  return entries;
-}
-async function createDiskStore(o) {
-  const file2 = join(o.cacheDir, CACHE_FILE);
-  const parser = `${o.parser.name}@${o.parser.version}`;
-  let entries = await readEntries(file2, o.fp.saltId, parser, o.logger);
-  let touched = /* @__PURE__ */ new Set();
-  let dirty = false;
-  return {
-    get(path, size, mtimeMs) {
-      const key = o.fp.key(path);
-      const hit = entries.get(key);
-      if (hit === void 0 || hit.size !== size || hit.mtimeMs !== mtimeMs) return void 0;
-      touched.add(key);
-      return hit.summary;
-    },
-    set(path, size, mtimeMs, summary) {
-      const key = o.fp.key(path);
-      entries.set(key, { size, mtimeMs, summary });
-      touched.add(key);
-      dirty = true;
-    },
-    async flush() {
-      if (!dirty && touched.size === entries.size) return;
-      const kept2 = /* @__PURE__ */ new Map();
-      for (const key of touched) {
-        const entry = entries.get(key);
-        if (entry !== void 0) kept2.set(key, entry);
-      }
-      const body = JSON.stringify({
-        format: FORMAT,
-        salt_id: o.fp.saltId,
-        parser,
-        entries: Object.fromEntries(kept2)
-      });
-      const tmp = `${file2}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
-      try {
-        await mkdir(o.cacheDir, { recursive: true, mode: 448 });
-        await writeFile(tmp, body, { mode: 384 });
-        await rename(tmp, file2);
-      } catch {
-        await rm(tmp, { force: true }).catch(() => void 0);
-        o.logger.event("cache_write_failed");
-        return;
-      }
-      entries = kept2;
-      touched = /* @__PURE__ */ new Set();
-      dirty = false;
-    }
-  };
-}
-
-// src/config.ts
-import { join as join2 } from "node:path";
-function parseLabels(raw) {
-  const value = (raw ?? "").trim().toLowerCase();
-  if (value === "") return { labels: "basic", invalid: false };
-  if (value === "basic" || value === "none" || value === "full") {
-    return { labels: value, invalid: false };
-  }
-  return { labels: "none", invalid: true };
-}
-function loadConfig(env, cwd, homedir2) {
-  const claudeDir = env.AGENT_LEDGER_CLAUDE_DIR || env.CLAUDE_CONFIG_DIR || join2(homedir2, ".claude");
-  const configDir = env.AGENT_LEDGER_CONFIG_DIR || join2(env.XDG_CONFIG_HOME || join2(homedir2, ".config"), "agent-ledger");
-  const cacheDir = env.AGENT_LEDGER_CACHE_DIR || join2(env.XDG_CACHE_HOME || join2(homedir2, ".cache"), "agent-ledger");
-  const { labels, invalid } = parseLabels(env.AGENT_LEDGER_LABELS);
-  return {
-    claudeDir,
-    configDir,
-    cacheDir,
-    labels,
-    labelsInvalid: invalid,
-    pricingOverridePath: env.AGENT_LEDGER_PRICING || join2(configDir, "pricing.json"),
-    sessionIdEnv: env.CLAUDE_CODE_SESSION_ID || null,
-    cwd
-  };
-}
-
-// src/pricing.ts
-import { readFile as readFile2 } from "node:fs/promises";
 
 // node_modules/zod/v4/classic/external.js
 var external_exports = {};
@@ -1372,14 +1262,14 @@ function codePointLength(str) {
   const units = str.length;
   if (!highSurrogate.test(str))
     return units;
-  let count = units;
+  let count2 = units;
   for (let i = 0; i < units - 1; i++) {
     if ((str.charCodeAt(i) & 64512) === 55296 && (str.charCodeAt(i + 1) & 64512) === 56320) {
-      count--;
+      count2--;
       i++;
     }
   }
-  return count;
+  return count2;
 }
 function getLengthableOrigin(input2) {
   if (Array.isArray(input2))
@@ -1449,8 +1339,8 @@ function base64urlToUint8Array(base64url3) {
 function uint8ArrayToBase64url(bytes) {
   return uint8ArrayToBase64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 }
-function hexToUint8Array(hex3) {
-  const cleanHex = hex3.replace(/^0x/, "");
+function hexToUint8Array(hex4) {
+  const cleanHex = hex4.replace(/^0x/, "");
   if (cleanHex.length % 2 !== 0) {
     throw new Error("Invalid hex string length");
   }
@@ -5212,7 +5102,7 @@ var recursive = /* @__PURE__ */ new WeakMap();
 var NONE = 0;
 var ASSUMED = 1;
 var PROVEN = 2;
-function isRecursive(inst, stack, resolve) {
+function isRecursive(inst, stack, resolve3) {
   const cached2 = recursive.get(inst);
   if (cached2 !== void 0)
     return cached2 ? PROVEN : NONE;
@@ -5222,7 +5112,7 @@ function isRecursive(inst, stack, resolve) {
   let result = NONE;
   const check2 = (child) => {
     if (result !== PROVEN && child?._zod) {
-      const answer = isRecursive(child, stack, resolve);
+      const answer = isRecursive(child, stack, resolve3);
       if (answer > result)
         result = answer;
     }
@@ -5233,7 +5123,7 @@ function isRecursive(inst, stack, resolve) {
       const desc = Object.getOwnPropertyDescriptor(sh, key);
       if (spread && !desc.enumerable)
         continue;
-      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve) : NONE;
+      const child = desc.get ? ASSUMED : desc.value?._zod ? isRecursive(desc.value, stack, resolve3) : NONE;
       if (child > answer)
         answer = child;
     }
@@ -5297,7 +5187,7 @@ function isRecursive(inst, stack, resolve) {
       break;
     // `$ZodLazy` caches its inner on the def, so a resolved edge is followed exactly
     case "lazy": {
-      const inner = def._cachedInner ?? (resolve ? inst._zod.innerType : void 0);
+      const inner = def._cachedInner ?? (resolve3 ? inst._zod.innerType : void 0);
       merge2(inner ? isRecursive(inner, stack, false) : ASSUMED);
       break;
     }
@@ -5762,8 +5652,8 @@ function az_default() {
 }
 
 // node_modules/zod/v4/locales/be.js
-function getBelarusianPlural(count, one, few, many) {
-  const absCount = Math.abs(count);
+function getBelarusianPlural(count2, one, few, many) {
+  const absCount = Math.abs(count2);
   const lastDigit = absCount % 10;
   const lastTwoDigits = absCount % 100;
   if (lastTwoDigits >= 11 && lastTwoDigits <= 19) {
@@ -8410,8 +8300,8 @@ function hu_default() {
 }
 
 // node_modules/zod/v4/locales/hy.js
-function getArmenianPlural(count, one, many) {
-  return Math.abs(count) === 1 ? one : many;
+function getArmenianPlural(count2, one, many) {
+  return Math.abs(count2) === 1 ? one : many;
 }
 function withDefiniteArticle(word) {
   if (!word)
@@ -9495,8 +9385,8 @@ function ko_default() {
 }
 
 // node_modules/zod/v4/locales/lt.js
-var capitalizeFirstCharacter = (text2) => {
-  return text2.charAt(0).toUpperCase() + text2.slice(1);
+var capitalizeFirstCharacter = (text) => {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 };
 function getUnitTypeFromNumber(number4) {
   const abs = Math.abs(number4);
@@ -11149,8 +11039,8 @@ function ro_default() {
 }
 
 // node_modules/zod/v4/locales/ru.js
-function getRussianPlural(count, one, few, many) {
-  const absCount = Math.abs(count);
+function getRussianPlural(count2, one, few, many) {
+  const absCount = Math.abs(count2);
   const lastDigit = absCount % 10;
   const lastTwoDigits = absCount % 100;
   if (lastTwoDigits >= 11 && lastTwoDigits <= 19) {
@@ -19862,7 +19752,302 @@ function date4(params) {
   return _coercedDate(ZodDate, params);
 }
 
+// src/fs-mode.ts
+import { chmod, mkdir } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+
+// src/log.ts
+var KEY_PATTERN = /^[a-z_]{1,40}$/;
+var ERRNO_CODE = /^E[A-Z0-9]+$/;
+function errnoCode(error62) {
+  return typeof error62 === "object" && error62 !== null ? error62.code : void 0;
+}
+function isFsError(error62) {
+  const code = errnoCode(error62);
+  return typeof code === "string" && ERRNO_CODE.test(code);
+}
+function formatLine(name, fields) {
+  const kept2 = /* @__PURE__ */ new Map();
+  for (const [key, value] of Object.entries(fields ?? {})) {
+    if (!KEY_PATTERN.test(key) || key === "__proto__") continue;
+    if (typeof value === "boolean" || typeof value === "number" && Number.isFinite(value)) {
+      kept2.set(key, value);
+    }
+  }
+  if (kept2.size === 0) return `agent-ledger ${name}`;
+  return `agent-ledger ${name} ${JSON.stringify(Object.fromEntries(kept2))}`;
+}
+function createStderrLogger(write = (line) => {
+  process.stderr.write(line);
+}) {
+  return {
+    event(name, fields) {
+      try {
+        write(`${formatLine(name, fields)}
+`);
+      } catch {
+      }
+    }
+  };
+}
+
+// src/fs-mode.ts
+async function restrictMode(path, mode, logger) {
+  try {
+    await chmod(path, mode);
+  } catch (error62) {
+    if (errnoCode(error62) === "ENOENT") throw error62;
+    logger.event("mode_not_set");
+  }
+}
+async function makePrivateDir(dir, logger) {
+  const target = resolve(dir);
+  const first = await mkdir(target, { recursive: true, mode: 448 });
+  if (first === void 0) return;
+  const top = resolve(first);
+  for (let path = target; ; path = dirname(path)) {
+    const rel = relative(top, path);
+    if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return;
+    await restrictMode(path, 448, logger);
+    if (rel === "") return;
+  }
+}
+
+// src/types.ts
+var USAGE_GAPS = [
+  "iterations_multi",
+  // usage.iterations lists more than one entry
+  "iterations_other_type",
+  // an iterations entry has a type other than message
+  "iterations_mismatch",
+  // a single iterations entry whose token counts differ from the usage
+  "geo_non_global",
+  // usage.inference_geo is a string other than global
+  "cache_tier_unknown",
+  // usage.cache_creation holds tokens in an unknown ephemeral tier
+  "usage_count_invalid"
+  // a token or web search count is present but not a whole number from 0 to 1e9 (left out of the price)
+];
+
+// src/cache.ts
+var CACHE_FILE = "summaries-v1.json";
+var FORMAT = 1;
+var STALE_TEMP_MS = 10 * 60 * 1e3;
+var TEMP_FILE = new RegExp(`^${CACHE_FILE.replace(/\./g, "\\.")}\\.\\d+\\.[0-9a-f]+\\.tmp$`);
+var count = external_exports.int().min(0);
+var counts = external_exports.record(external_exports.string(), count);
+var nullableString = external_exports.string().nullable();
+var TokensSchema = external_exports.object({
+  input: count,
+  output: count,
+  cache_read: count,
+  cache_write_5m: count,
+  cache_write_1h: count
+});
+var ModelUsageSchema = external_exports.object({
+  inputTokens: external_exports.number(),
+  outputTokens: external_exports.number(),
+  cacheReadInputTokens: external_exports.number(),
+  cacheCreationInputTokens: external_exports.number(),
+  cacheCreationEphemeral5mInputTokens: external_exports.number().nullable(),
+  cacheCreationEphemeral1hInputTokens: external_exports.number().nullable(),
+  webSearchRequests: external_exports.number(),
+  costUSD: external_exports.number()
+});
+var SummarySchema = external_exports.object({
+  v: external_exports.literal(1),
+  firstTs: nullableString,
+  lastTs: nullableString,
+  firstCwdBasename: nullableString,
+  firstGitBranch: nullableString,
+  version: nullableString,
+  responses: external_exports.array(
+    external_exports.object({
+      msgId: external_exports.string(),
+      model: external_exports.string(),
+      ts: nullableString,
+      usage: TokensSchema.nullable(),
+      speed: external_exports.string(),
+      webSearchRequests: count,
+      gitBranch: nullableString,
+      isSidechain: external_exports.boolean(),
+      toolCalls: external_exports.array(external_exports.object({ toolUseId: external_exports.string(), name: external_exports.string(), fingerprint: external_exports.string() })),
+      usageGaps: external_exports.array(external_exports.enum(USAGE_GAPS))
+    })
+  ),
+  toolResults: external_exports.array(external_exports.object({ toolUseId: external_exports.string(), isError: external_exports.boolean(), errorFingerprint: nullableString })),
+  humanTurns: external_exports.array(external_exports.string()),
+  turnDurationsMs: external_exports.array(count),
+  compactions: external_exports.array(external_exports.string()),
+  costState: external_exports.object({ totalCostUSD: external_exports.number(), modelUsage: external_exports.record(external_exports.string(), ModelUsageSchema) }).nullable(),
+  stats: external_exports.object({
+    lines: count,
+    malformed: count,
+    truncatedLast: external_exports.boolean(),
+    syntheticLines: count,
+    recordTypes: counts,
+    missingFields: counts,
+    unknownUsageKeys: counts,
+    usageMismatch: count,
+    iterationTypes: counts
+  })
+});
+function isRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isEntry(value) {
+  return isRecord(value) && typeof value.size === "number" && Number.isFinite(value.size) && typeof value.mtimeMs === "number" && Number.isFinite(value.mtimeMs) && SummarySchema.safeParse(value.summary).success;
+}
+async function readEntries(file2, saltId, parser, logger) {
+  let text;
+  try {
+    text = await readFile(file2, "utf8");
+  } catch (error62) {
+    const code = errnoCode(error62);
+    if (code !== "ENOENT" && code !== "ENOTDIR") logger.event("cache_reset");
+    return /* @__PURE__ */ new Map();
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    parsed = null;
+  }
+  if (!isRecord(parsed) || parsed.format !== FORMAT || parsed.salt_id !== saltId || parsed.parser !== parser || !isRecord(parsed.entries)) {
+    logger.event("cache_reset");
+    return /* @__PURE__ */ new Map();
+  }
+  const entries = /* @__PURE__ */ new Map();
+  for (const [key, entry] of Object.entries(parsed.entries)) {
+    if (isEntry(entry)) entries.set(key, entry);
+  }
+  return entries;
+}
+async function removeStaleTemps(dir) {
+  let names;
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  const now = Date.now();
+  for (const name of names) {
+    if (!TEMP_FILE.test(name)) continue;
+    const path = join(dir, name);
+    try {
+      const st = await lstat(path);
+      if (st.isFile() && now - st.mtimeMs > STALE_TEMP_MS) await rm(path, { force: true });
+    } catch {
+    }
+  }
+}
+async function createDiskStore(o) {
+  const file2 = join(o.cacheDir, CACHE_FILE);
+  const parser = `${o.parser.name}@${o.parser.version}`;
+  await removeStaleTemps(o.cacheDir);
+  let entries = await readEntries(file2, o.fp.saltId, parser, o.logger);
+  let touched = /* @__PURE__ */ new Set();
+  let dirty = false;
+  return {
+    get(path, size, mtimeMs) {
+      const key = o.fp.key(path);
+      const hit = entries.get(key);
+      if (hit === void 0 || hit.size !== size || hit.mtimeMs !== mtimeMs) return void 0;
+      touched.add(key);
+      return hit.summary;
+    },
+    set(path, size, mtimeMs, summary) {
+      const key = o.fp.key(path);
+      entries.set(key, { size, mtimeMs, summary });
+      touched.add(key);
+      dirty = true;
+    },
+    clear() {
+      entries = /* @__PURE__ */ new Map();
+      touched = /* @__PURE__ */ new Set();
+      dirty = true;
+    },
+    async flush(options) {
+      const prune = (options?.prune ?? true) && touched.size > 0;
+      if (!dirty && (!prune || touched.size === entries.size)) return;
+      let kept2 = entries;
+      if (prune) {
+        kept2 = /* @__PURE__ */ new Map();
+        for (const key of touched) {
+          const entry = entries.get(key);
+          if (entry !== void 0) kept2.set(key, entry);
+        }
+      }
+      const body = JSON.stringify({
+        format: FORMAT,
+        salt_id: o.fp.saltId,
+        parser,
+        entries: Object.fromEntries(kept2)
+      });
+      const tmp = `${file2}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+      try {
+        await makePrivateDir(o.cacheDir, o.logger);
+        await writeFile(tmp, body, { mode: 384 });
+        await rename(tmp, file2);
+      } catch {
+        await rm(tmp, { force: true }).catch(() => void 0);
+        o.logger.event("cache_write_failed");
+        return;
+      }
+      entries = kept2;
+      touched = /* @__PURE__ */ new Set();
+      dirty = false;
+    }
+  };
+}
+
+// src/config.ts
+import { isAbsolute as isAbsolute2, join as join2, resolve as resolve2 } from "node:path";
+var PATH_VARIABLES = [
+  "AGENT_LEDGER_CLAUDE_DIR",
+  "CLAUDE_CONFIG_DIR",
+  "AGENT_LEDGER_CONFIG_DIR",
+  "AGENT_LEDGER_CACHE_DIR",
+  "AGENT_LEDGER_PRICING",
+  "XDG_CONFIG_HOME",
+  "XDG_CACHE_HOME"
+];
+function parseLabels(raw) {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (value === "") return { labels: "basic", invalid: false };
+  if (value === "basic" || value === "none" || value === "full") {
+    return { labels: value, invalid: false };
+  }
+  return { labels: "none", invalid: true };
+}
+function loadConfig(env, cwd, homedir2) {
+  const paths = {};
+  let relativePathsIgnored = 0;
+  for (const name of PATH_VARIABLES) {
+    const value = env[name];
+    if (value === void 0 || value === "") continue;
+    if (isAbsolute2(value)) paths[name] = name === "AGENT_LEDGER_PRICING" ? value : resolve2(value);
+    else relativePathsIgnored++;
+  }
+  const claudeDir = paths.AGENT_LEDGER_CLAUDE_DIR ?? paths.CLAUDE_CONFIG_DIR ?? join2(homedir2, ".claude");
+  const configDir = paths.AGENT_LEDGER_CONFIG_DIR ?? join2(paths.XDG_CONFIG_HOME ?? join2(homedir2, ".config"), "agent-ledger");
+  const cacheDir = paths.AGENT_LEDGER_CACHE_DIR ?? join2(paths.XDG_CACHE_HOME ?? join2(homedir2, ".cache"), "agent-ledger");
+  const { labels, invalid } = parseLabels(env.AGENT_LEDGER_LABELS);
+  return {
+    claudeDir,
+    configDir,
+    cacheDir,
+    labels,
+    labelsInvalid: invalid,
+    pricingOverridePath: paths.AGENT_LEDGER_PRICING ?? join2(configDir, "pricing.json"),
+    sessionIdEnv: env.CLAUDE_CODE_SESSION_ID || null,
+    cwd,
+    relativePathsIgnored
+  };
+}
+
 // src/pricing.ts
+import { readFile as readFile2 } from "node:fs/promises";
 var price = external_exports.number().min(0, { error: "price must be finite and >= 0" });
 var priceSetShape = {
   input: price.optional(),
@@ -19907,15 +20092,15 @@ function mergePricing(base, override) {
   return merged;
 }
 async function loadPricing(base, overridePath) {
-  let text2;
+  let text;
   try {
-    text2 = await readFile2(overridePath, "utf8");
+    text = await readFile2(overridePath, "utf8");
   } catch (e) {
     if (e.code === "ENOENT") return { table: base, overrideInvalid: false };
     return { table: base, overrideInvalid: true };
   }
   try {
-    return { table: mergePricing(base, JSON.parse(text2)), overrideInvalid: false };
+    return { table: mergePricing(base, JSON.parse(text)), overrideInvalid: false };
   } catch {
     return { table: base, overrideInvalid: true };
   }
@@ -19925,9 +20110,7 @@ function lookupModel(table, model) {
   return find(model) ?? find(model.replace(/-\d{8}$/, ""));
 }
 var CATEGORIES = ["input", "output", "cache_read", "cache_write_5m", "cache_write_1h"];
-function effectivePrices(model, speed, usage) {
-  if (speed === "fast") return model.fast ?? null;
-  if (speed !== "standard") return null;
+function tierFor(model, usage) {
   const prompt = usage.input + usage.cache_read + usage.cache_write_5m + usage.cache_write_1h;
   let chosen = null;
   for (const t of model.tiers ?? []) {
@@ -19935,6 +20118,25 @@ function effectivePrices(model, speed, usage) {
       chosen = t;
     }
   }
+  return chosen;
+}
+function tierSurchargeNano(model, usage) {
+  const tier2 = tierFor(model, usage);
+  if (tier2 === null) return null;
+  let nano = 0;
+  for (const c of CATEGORIES) {
+    const count2 = usage[c];
+    if (count2 <= 0) continue;
+    const base = model[c];
+    if (base === void 0) return null;
+    nano += Math.round(count2 * (tier2[c] ?? base) * 1e3) - Math.round(count2 * base * 1e3);
+  }
+  return nano;
+}
+function effectivePrices(model, speed, usage) {
+  if (speed === "fast") return model.fast ?? null;
+  if (speed !== "standard") return null;
+  const chosen = tierFor(model, usage);
   if (chosen === null) return model;
   const merged = {};
   for (const c of CATEGORIES) {
@@ -19960,11 +20162,11 @@ function priceResponse(r, table) {
   let nano = 0;
   let writeNano = 0;
   for (const c of CATEGORIES) {
-    const count = r.usage[c];
-    if (count <= 0) continue;
+    const count2 = r.usage[c];
+    if (count2 <= 0) continue;
     const p = prices[c];
     if (p === void 0) return { ...blank, unpricedKey: speedKey, unpricedCategory: c };
-    const part = Math.round(count * p * 1e3);
+    const part = Math.round(count2 * p * 1e3);
     nano += part;
     if (c === "cache_write_5m" || c === "cache_write_1h") writeNano += part;
   }
@@ -19978,7 +20180,6 @@ function priceResponse(r, table) {
 }
 
 // src/cost.ts
-var COST_BASIS = "API-equivalent cost at list prices (USD); subscription plans are billed differently";
 function usd(nano) {
   return Math.round(nano / 1e3) / 1e6;
 }
@@ -20005,6 +20206,9 @@ function sumResponses(rs, table) {
     unpriced: [],
     missingUsage: 0,
     unpricedWebSearch: 0,
+    usageGaps: Object.fromEntries(USAGE_GAPS.map((g) => [g, 0])),
+    // A null prototype keeps a model id such as `__proto__` an ordinary key; it is copied to a
+    // plain object before it is returned.
     models: /* @__PURE__ */ Object.create(null)
   };
   const unpriced = /* @__PURE__ */ new Set();
@@ -20033,6 +20237,7 @@ function sumResponses(rs, table) {
       totals.writeNano += cost.writeNano;
       entry.nano += cost.nano;
       totals.unpricedWebSearch += cost.unpricedWebSearch;
+      for (const gap of r.usageGaps) totals.usageGaps[gap] += 1;
     }
   }
   totals.unpriced = [...unpriced].sort();
@@ -20049,7 +20254,7 @@ function reconcile(computedNano, cs) {
 
 // src/fingerprint.ts
 import { createHash, createHmac, randomBytes as randomBytes2 } from "node:crypto";
-import { mkdir as mkdir2, readFile as readFile3, writeFile as writeFile2 } from "node:fs/promises";
+import { link, readFile as readFile3, rename as rename2, rm as rm2, writeFile as writeFile2 } from "node:fs/promises";
 import { join as join3 } from "node:path";
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") {
@@ -20067,15 +20272,15 @@ function canonicalJson(value) {
   }
   return `{${parts.join(",")}}`;
 }
-function normalizeErrorText(text2) {
-  return text2.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
+function normalizeErrorText(text) {
+  return text.toLowerCase().replace(/\d+/g, "#").replace(/\s+/g, " ").trim();
 }
 function createFingerprinter(salt) {
   const digest = (domain2, payload) => createHmac("sha256", salt).update(`${domain2}\0${payload}`).digest("hex");
   return {
     saltId: createHash("sha256").update(salt).digest("hex").slice(0, 8),
     call: (name, input2) => digest("call", canonicalJson({ name, input: input2 })).slice(0, 12),
-    error: (text2) => digest("error", normalizeErrorText(text2)).slice(0, 12),
+    error: (text) => digest("error", normalizeErrorText(text)).slice(0, 12),
     label: (kind, value) => digest(`label:${kind}`, value).slice(0, 12),
     key: (value) => digest("key", value).slice(0, 32)
   };
@@ -20083,57 +20288,95 @@ function createFingerprinter(salt) {
 var SALT_PATTERN = /^[0-9a-f]{64}$/;
 var READ_RETRIES = 5;
 var RETRY_DELAY_MS = 20;
-var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-function isErrno(error62, code) {
-  return typeof error62 === "object" && error62 !== null && error62.code === code;
-}
-async function loadOrCreateSalt(configDir, logger) {
-  await mkdir2(configDir, { recursive: true, mode: 448 });
-  const file2 = join3(configDir, "salt");
-  const fresh = () => randomBytes2(32);
-  const hex3 = (salt) => `${salt.toString("hex")}
+var sleep = (ms) => new Promise((resolve3) => setTimeout(resolve3, ms));
+var hex3 = (salt) => `${salt.toString("hex")}
 `;
-  const created = fresh();
+async function writeTemp(file2, salt, logger) {
+  const tmp = `${file2}.${process.pid}.${randomBytes2(6).toString("hex")}.tmp`;
+  await writeFile2(tmp, hex3(salt), { flag: "wx", mode: 384 });
+  await restrictMode(tmp, 384, logger);
+  return tmp;
+}
+async function createSalt(file2, salt, logger) {
+  const tmp = await writeTemp(file2, salt, logger);
   try {
-    await writeFile2(file2, hex3(created), { flag: "wx", mode: 384 });
-    return created;
+    await link(tmp, file2);
+    return true;
   } catch (error62) {
-    if (!isErrno(error62, "EEXIST")) throw error62;
+    if (errnoCode(error62) === "EEXIST") return false;
+    try {
+      await writeFile2(file2, hex3(salt), { flag: "wx", mode: 384 });
+      await restrictMode(file2, 384, logger);
+      return true;
+    } catch (fallback) {
+      if (errnoCode(fallback) === "EEXIST") return false;
+      throw fallback;
+    }
+  } finally {
+    await rm2(tmp, { force: true });
   }
+}
+async function readSalt(file2) {
   let content = "";
   for (let attempt = 0; attempt <= READ_RETRIES; attempt++) {
     content = (await readFile3(file2, "utf8")).trim();
     if (content !== "" || attempt === READ_RETRIES) break;
     await sleep(RETRY_DELAY_MS);
   }
+  return content;
+}
+async function readExistingSalt(file2) {
+  try {
+    return await readSalt(file2);
+  } catch (error62) {
+    if (errnoCode(error62) === "ENOENT") return null;
+    throw error62;
+  }
+}
+async function loadOrCreateSalt(configDir, logger) {
+  const file2 = join3(configDir, "salt");
+  let content = await readExistingSalt(file2);
+  if (content === null) {
+    await makePrivateDir(configDir, logger);
+    const created = randomBytes2(32);
+    if (await createSalt(file2, created, logger)) return created;
+    content = await readSalt(file2);
+  }
   if (SALT_PATTERN.test(content)) return Buffer.from(content, "hex");
-  const replacement = fresh();
-  await writeFile2(file2, hex3(replacement), { mode: 384 });
+  const replacement = randomBytes2(32);
+  const tmp = await writeTemp(file2, replacement, logger);
+  try {
+    await rename2(tmp, file2);
+  } finally {
+    await rm2(tmp, { force: true });
+  }
   logger.event("salt_replaced");
-  return replacement;
+  const onDisk = (await readFile3(file2, "utf8")).trim();
+  return SALT_PATTERN.test(onDisk) ? Buffer.from(onDisk, "hex") : replacement;
 }
 
 // src/discovery.ts
-import { lstat, readdir, readFile as readFile4 } from "node:fs/promises";
+import { lstat as lstat2, readdir as readdir2, readFile as readFile4 } from "node:fs/promises";
 import { join as join4 } from "node:path";
 
 // src/safe.ts
 var SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 var SAFE_MODEL = /^[A-Za-z0-9_.:()<> -]{1,60}$/;
+var SAFE_TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
 var SAFE_AGENT_TYPE = /^[A-Za-z0-9_.:-]{1,64}$/;
 var OTHER = "(other)";
 
+// src/order.ts
+var byString = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+
 // src/discovery.ts
 var TRANSCRIPT_EXT = ".jsonl";
+var META_MAX_BYTES = 64 * 1024;
 var SUBAGENT_FILE = /^agent-.+\.jsonl$/;
-function errnoCode(error62) {
-  return typeof error62 === "object" && error62 !== null ? error62.code : void 0;
-}
 var isAbsent = (error62) => {
   const code = errnoCode(error62);
   return code === "ENOENT" || code === "ENOTDIR";
 };
-var byString = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 var Walker = class {
   unreadable = 0;
   /**
@@ -20142,7 +20385,7 @@ var Walker = class {
    */
   async entry(path, optional2 = false) {
     try {
-      const st = await lstat(path);
+      const st = await lstat2(path);
       if (st.isDirectory()) return { kind: "dir", size: st.size, mtimeMs: st.mtimeMs };
       if (st.isFile()) return { kind: "file", size: st.size, mtimeMs: st.mtimeMs };
       return { kind: "other" };
@@ -20154,7 +20397,7 @@ var Walker = class {
   /** Lists a directory that was just seen by `entry`; any failure counts as unreadable. */
   async names(dir) {
     try {
-      return (await readdir(dir)).sort(byString);
+      return (await readdir2(dir)).sort(byString);
     } catch {
       this.unreadable++;
       return [];
@@ -20170,8 +20413,8 @@ var Walker = class {
     const e = await this.entry(path);
     return e.kind === "file" ? { path, size: e.size, mtimeMs: e.mtimeMs } : null;
   }
-  async subagents(projectPath, sessionId2) {
-    const sessionDir = join4(projectPath, sessionId2);
+  async subagents(projectPath, sessionId) {
+    const sessionDir = join4(projectPath, sessionId);
     if ((await this.entry(sessionDir, true)).kind !== "dir") return [];
     const subDir = join4(sessionDir, "subagents");
     if ((await this.entry(subDir, true)).kind !== "dir") return [];
@@ -20182,33 +20425,47 @@ var Walker = class {
       if (file2 === null) continue;
       const agentId = name.slice(0, -TRANSCRIPT_EXT.length);
       if (!this.safeId(agentId)) continue;
-      found.push({ ...file2, agentId, meta: await readMeta(join4(subDir, `${agentId}.meta.json`)) });
+      found.push({ ...file2, agentId, meta: await this.meta(join4(subDir, `${agentId}.meta.json`)) });
     }
     return found.sort((a, b) => byString(a.agentId, b.agentId));
   }
-};
-var kept = (value, pattern) => typeof value !== "string" ? null : pattern.test(value) ? value : OTHER;
-async function readMeta(path) {
-  try {
-    if (!(await lstat(path)).isFile()) return null;
-    const parsed = JSON.parse(await readFile4(path, "utf8"));
+  /**
+   * A subagent's meta, or null when it is missing, not a regular file, larger than
+   * META_MAX_BYTES or not a JSON object. A failure other than a missing file counts as unreadable.
+   */
+  async meta(path) {
+    let text;
+    try {
+      const st = await lstat2(path);
+      if (!st.isFile() || st.size > META_MAX_BYTES) return null;
+      text = await readFile4(path, "utf8");
+    } catch (error62) {
+      if (!isAbsent(error62)) this.unreadable++;
+      return null;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
     const raw = parsed;
     return {
       agentType: kept(raw.agentType, SAFE_AGENT_TYPE),
       model: kept(raw.model, SAFE_MODEL),
-      spawnDepth: Number.isInteger(raw.spawnDepth) ? raw.spawnDepth : null
+      spawnDepth: isDepth(raw.spawnDepth) ? raw.spawnDepth : null
     };
-  } catch {
-    return null;
   }
-}
+};
+var kept = (value, pattern) => typeof value !== "string" ? null : pattern.test(value) ? value : OTHER;
+var isDepth = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 async function discover(claudeDir) {
   const walker = new Walker();
   const projectsPath = join4(claudeDir, "projects");
   let projectNames;
   try {
-    projectNames = (await readdir(projectsPath)).sort(byString);
+    projectNames = (await readdir2(projectsPath)).sort(byString);
   } catch (error62) {
     const missing = isAbsent(error62);
     return {
@@ -20246,7 +20503,6 @@ async function discover(claudeDir) {
 }
 
 // src/ledger.ts
-var byString2 = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 function epochOrLast(ts) {
   if (ts === null) return Number.POSITIVE_INFINITY;
   const ms = Date.parse(ts);
@@ -20257,7 +20513,7 @@ function compareOwners(a, b) {
   const tb = epochOrLast(b.t.summary.firstTs);
   if (ta !== tb) return ta < tb ? -1 : 1;
   if (a.t.kind !== b.t.kind) return a.t.kind === "main" ? -1 : 1;
-  return byString2(a.sessionId, b.sessionId) || byString2(a.t.agentId ?? "", b.t.agentId ?? "");
+  return byString(a.sessionId, b.sessionId) || byString(a.t.agentId ?? "", b.t.agentId ?? "");
 }
 function assignOwnership(sessions) {
   const all = sessions.flatMap((s) => [s.main, ...s.subagents].map((t) => ({ sessionId: s.id, t })));
@@ -20275,11 +20531,27 @@ function assignOwnership(sessions) {
   }
 }
 function latest(a, b) {
-  if (a === null) return b;
-  if (b === null) return a;
-  return Date.parse(b) > Date.parse(a) ? b : a;
+  const ms = (ts) => ts === null ? Number.NaN : Date.parse(ts);
+  if (!Number.isFinite(ms(b))) return Number.isFinite(ms(a)) ? a : null;
+  if (!Number.isFinite(ms(a))) return b;
+  return ms(b) > ms(a) ? b : a;
 }
 async function buildLedger(o, discovery) {
+  for (let i = 0; i < discovery.unreadable; i++) o.logger.event("file_unreadable");
+  if (discovery.duplicateSessionIds > 0) {
+    o.logger.event("duplicate_session_id", { count: discovery.duplicateSessionIds });
+  }
+  const attempt = { cacheHits: 0 };
+  try {
+    return await buildOnce(o, discovery, attempt);
+  } catch (error62) {
+    if (attempt.cacheHits === 0) throw error62;
+    o.store.clear();
+    o.logger.event("cache_reset");
+    return buildOnce(o, discovery, { cacheHits: 0 });
+  }
+}
+async function buildOnce(o, discovery, attempt) {
   const stats = {
     projects: discovery.projects,
     projectsDirMissing: discovery.projectsDirMissing,
@@ -20291,26 +20563,24 @@ async function buildLedger(o, discovery) {
     metaMissing: 0,
     duplicateSessionIds: discovery.duplicateSessionIds
   };
-  for (let i = 0; i < discovery.unreadable; i++) o.logger.event("file_unreadable");
-  if (discovery.duplicateSessionIds > 0) {
-    o.logger.event("duplicate_session_id", { count: discovery.duplicateSessionIds });
-  }
   const summarize = async (file2) => {
+    const cached2 = o.store.get(file2.path, file2.size, file2.mtimeMs);
+    if (cached2 !== void 0) {
+      stats.cacheHits++;
+      attempt.cacheHits++;
+      return cached2;
+    }
+    let summary;
     try {
-      const cached2 = o.store.get(file2.path, file2.size, file2.mtimeMs);
-      if (cached2 !== void 0) {
-        stats.cacheHits++;
-        return cached2;
-      }
-      const summary = await o.adapter.parseFile(file2.path, o.fp);
-      o.store.set(file2.path, file2.size, file2.mtimeMs, summary);
-      stats.parsed++;
-      return summary;
+      summary = await o.adapter.parseFile(file2.path, o.fp);
     } catch {
       stats.unreadable++;
       o.logger.event("file_unreadable");
       return null;
     }
+    o.store.set(file2.path, file2.size, file2.mtimeMs, summary);
+    stats.parsed++;
+    return summary;
   };
   const transcript = (kind, file2, summary, agentId, meta3) => ({
     kind,
@@ -20338,7 +20608,7 @@ async function buildLedger(o, discovery) {
       if (sub.meta === null) stats.metaMissing++;
       subagents.push(transcript("subagent", sub, summary, sub.agentId, sub.meta));
     }
-    subagents.sort((a, b) => byString2(a.agentId ?? "", b.agentId ?? ""));
+    subagents.sort((a, b) => byString(a.agentId ?? "", b.agentId ?? ""));
     sessions.push({
       id: found.id,
       projectDir: found.projectDir,
@@ -20349,9 +20619,9 @@ async function buildLedger(o, discovery) {
       subagents
     });
   }
-  sessions.sort((a, b) => byString2(a.id, b.id));
+  sessions.sort((a, b) => byString(a.id, b.id));
   assignOwnership(sessions);
-  await o.store.flush();
+  await o.store.flush({ prune: !discovery.projectsDirMissing && discovery.sessions.length > 0 });
   o.logger.event("ledger_loaded", {
     sessions: sessions.length,
     projects: stats.projects,
@@ -20368,40 +20638,16 @@ async function buildLedger(o, discovery) {
 async function loadLedger(o) {
   return buildLedger(o, await discover(o.claudeDir));
 }
-function transcriptsOf(s, includeSubagents2) {
-  return includeSubagents2 ? [s.main, ...s.subagents] : [s.main];
+function transcriptsOf(s, includeSubagents) {
+  return includeSubagents ? [s.main, ...s.subagents] : [s.main];
 }
-function allResponses(s, includeSubagents2) {
-  return transcriptsOf(s, includeSubagents2).flatMap((t) => t.owned);
-}
-
-// src/log.ts
-var KEY_PATTERN = /^[a-z_]{1,40}$/;
-function formatLine(name, fields) {
-  const kept2 = /* @__PURE__ */ new Map();
-  for (const [key, value] of Object.entries(fields ?? {})) {
-    if (!KEY_PATTERN.test(key) || key === "__proto__") continue;
-    if (typeof value === "boolean" || typeof value === "number" && Number.isFinite(value)) {
-      kept2.set(key, value);
-    }
-  }
-  if (kept2.size === 0) return `agent-ledger ${name}`;
-  return `agent-ledger ${name} ${JSON.stringify(Object.fromEntries(kept2))}`;
-}
-function createStderrLogger(write = (line) => {
-  process.stderr.write(line);
-}) {
-  return {
-    event(name, fields) {
-      write(`${formatLine(name, fields)}
-`);
-    }
-  };
+function allResponses(s, includeSubagents) {
+  return transcriptsOf(s, includeSubagents).flatMap((t) => t.owned);
 }
 
 // src/parser/claude-code.ts
 import { createReadStream } from "node:fs";
-var PARSER_VERSION = 1;
+var PARSER_VERSION = 5;
 var USAGE_KEYS = [
   "input_tokens",
   "output_tokens",
@@ -20410,17 +20656,26 @@ var USAGE_KEYS = [
   "cache_creation",
   "speed",
   "service_tier",
-  "server_tool_use"
+  "server_tool_use",
+  "iterations",
+  "inference_geo",
+  // A breakdown of output_tokens (such as the thinking tokens among them), not tokens on top of
+  // them: pricing output_tokens already covers it, so it is known and not priced again.
+  "output_tokens_details"
 ];
 var SAFE_STAT = /^[A-Za-z0-9_.-]{1,40}$/;
-var SAFE_TS = /^[0-9TZ:.+-]{10,40}$/;
+var SAFE_TS = /^\d{4}-\d{2}-\d{2}T[0-9Z:.+-]{1,29}$/;
 var KNOWN_CACHE_CREATION_KEYS = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
 var KNOWN_SERVER_TOOL_KEYS = ["web_search_requests", "web_fetch_requests"];
-var SAFE_TOOL = /^[A-Za-z0-9_.:-]{1,128}$/;
-var SAFE_BRANCH = /^[^\u0000-\u001f\u007f]{1,200}$/;
+var ITERATION_TOKEN_KEYS = ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"];
+var SAFE_BRANCH = /^[^\p{Cc}\p{Cf}\u2028\u2029]{1,200}$/u;
 var TITLE_MAX = 80;
 var isObj = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 var isNum = (value) => typeof value === "number" && Number.isFinite(value);
+var isCount = (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+var MAX_PER_RESPONSE = 1e9;
+var isTokenCount = (value) => isCount(value) && value <= MAX_PER_RESPONSE;
+var isRejectedCount = (value) => value !== void 0 && value !== null && !isTokenCount(value);
 var safeStat = (value) => SAFE_STAT.test(value) ? value : OTHER;
 var safeBranch = (value) => typeof value !== "string" || value === "" ? null : SAFE_BRANCH.test(value) ? value : OTHER;
 var safeModel = (value) => SAFE_MODEL.test(value) ? value : OTHER;
@@ -20432,7 +20687,9 @@ function toRecord(map2) {
 }
 function timestampOf(record2) {
   const ts = record2.timestamp;
-  return typeof ts === "string" && SAFE_TS.test(ts) && Number.isFinite(Date.parse(ts)) ? ts : null;
+  if (typeof ts !== "string" || !SAFE_TS.test(ts)) return null;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 async function* readLines(path) {
   let pending = [];
@@ -20444,54 +20701,98 @@ async function* readLines(path) {
         if (start < chunk.length) pending.push(chunk.subarray(start));
         break;
       }
-      pending.push(chunk.subarray(start, index));
-      yield { text: Buffer.concat(pending).toString("utf8"), terminated: true };
+      const piece = chunk.subarray(start, index);
+      yield { bytes: pending.length === 0 ? piece : Buffer.concat([...pending, piece]), terminated: true };
       pending = [];
       start = index + 1;
     }
   }
   const rest = Buffer.concat(pending);
-  if (rest.length > 0) yield { text: rest.toString("utf8"), terminated: false };
+  if (rest.length > 0) yield { bytes: rest, terminated: false };
 }
-function mapUsage(usage, missing, unknown2) {
+var AI_TITLE = Buffer.from('"ai-title"');
+function iterationGaps(raw, top, m, gaps) {
+  if (!Array.isArray(raw)) return;
+  if (raw.length > 1) gaps.add("iterations_multi");
+  for (const entry of raw) {
+    const type = isObj(entry) && typeof entry.type === "string" ? safeStat(entry.type) : "(none)";
+    bump(m.iterationTypes, type);
+    if (type !== "message") gaps.add("iterations_other_type");
+  }
+  const only = raw[0];
+  if (raw.length === 1 && isObj(only) && ITERATION_TOKEN_KEYS.some((key) => isTokenCount(only[key]) && only[key] !== top[key])) {
+    gaps.add("iterations_mismatch");
+  }
+}
+function mapUsage(usage, m) {
+  const gaps = /* @__PURE__ */ new Set();
+  const check2 = (value) => {
+    if (isRejectedCount(value)) gaps.add("usage_count_invalid");
+  };
   const tokens = (key) => {
     const value = usage[key];
-    if (isNum(value)) return value;
-    bump(missing, `usage.${key}`);
+    if (isTokenCount(value)) return value;
+    bump(m.missing, `usage.${key}`);
+    check2(value);
     return 0;
   };
   const input2 = tokens("input_tokens");
   const output2 = tokens("output_tokens");
   const cacheRead = tokens("cache_read_input_tokens");
   const total = usage.cache_creation_input_tokens;
-  const totalOk = isNum(total);
-  if (!totalOk) bump(missing, "usage.cache_creation_input_tokens");
+  const totalOk = isTokenCount(total);
+  if (!totalOk) {
+    bump(m.missing, "usage.cache_creation_input_tokens");
+    check2(total);
+  }
   let write5m;
   let write1h = 0;
   const split = usage.cache_creation;
   if (isObj(split)) {
-    write5m = isNum(split.ephemeral_5m_input_tokens) ? split.ephemeral_5m_input_tokens : 0;
-    write1h = isNum(split.ephemeral_1h_input_tokens) ? split.ephemeral_1h_input_tokens : 0;
+    write5m = isTokenCount(split.ephemeral_5m_input_tokens) ? split.ephemeral_5m_input_tokens : 0;
+    write1h = isTokenCount(split.ephemeral_1h_input_tokens) ? split.ephemeral_1h_input_tokens : 0;
+    check2(split.ephemeral_5m_input_tokens);
+    check2(split.ephemeral_1h_input_tokens);
     if (totalOk && write5m + write1h !== total) {
       write5m = Math.max(0, write5m + (total - write5m - write1h));
-      bump(missing, "usage.cache_creation.split");
+      bump(m.missing, "usage.cache_creation.split");
     }
-    for (const key of Object.keys(split)) {
-      if (!KNOWN_CACHE_CREATION_KEYS.includes(key)) bump(unknown2, safeStat(`cache_creation.${key}`));
+    for (const [key, value] of Object.entries(split)) {
+      if (KNOWN_CACHE_CREATION_KEYS.includes(key)) continue;
+      bump(m.unknown, `cache_creation.${safeStat(key)}`);
+      if (key.startsWith("ephemeral_") && typeof value === "number" && value > 0) gaps.add("cache_tier_unknown");
     }
   } else {
     write5m = totalOk ? total : 0;
   }
+  let webSearchRequests = 0;
   const tool = usage.server_tool_use;
   if (isObj(tool)) {
+    if (isTokenCount(tool.web_search_requests)) webSearchRequests = tool.web_search_requests;
+    else if (tool.web_search_requests !== void 0) {
+      bump(m.missing, "usage.server_tool_use.web_search_requests");
+      check2(tool.web_search_requests);
+    }
     for (const key of Object.keys(tool)) {
-      if (!KNOWN_SERVER_TOOL_KEYS.includes(key)) bump(unknown2, safeStat(`server_tool_use.${key}`));
+      if (!KNOWN_SERVER_TOOL_KEYS.includes(key)) bump(m.unknown, `server_tool_use.${safeStat(key)}`);
     }
   }
   for (const key of Object.keys(usage)) {
-    if (!USAGE_KEYS.includes(key)) bump(unknown2, safeStat(key));
+    if (!USAGE_KEYS.includes(key)) bump(m.unknown, safeStat(key));
   }
-  return { input: input2, output: output2, cache_read: cacheRead, cache_write_5m: write5m, cache_write_1h: write1h };
+  const top = {
+    input_tokens: input2,
+    output_tokens: output2,
+    cache_read_input_tokens: cacheRead,
+    cache_creation_input_tokens: totalOk ? total : 0
+  };
+  iterationGaps(usage.iterations, top, m, gaps);
+  if (typeof usage.inference_geo === "string" && usage.inference_geo !== "global") gaps.add("geo_non_global");
+  return {
+    tokens: { input: input2, output: output2, cache_read: cacheRead, cache_write_5m: write5m, cache_write_1h: write1h },
+    gaps: USAGE_GAPS.filter((g) => gaps.has(g)),
+    webSearchRequests
+  };
 }
 function errorText(content) {
   if (typeof content === "string") return content;
@@ -20558,6 +20859,8 @@ async function parseFile(path, fp) {
   const recordTypes = /* @__PURE__ */ new Map();
   const missing = /* @__PURE__ */ new Map();
   const unknownUsage = /* @__PURE__ */ new Map();
+  const iterationTypes = /* @__PURE__ */ new Map();
+  const maps = { missing, unknown: unknownUsage, iterationTypes };
   let firstTs = null;
   let lastTs = null;
   let firstCwdBasename = null;
@@ -20571,12 +20874,13 @@ async function parseFile(path, fp) {
   const compactions = [];
   let costState = null;
   let order = 0;
-  for await (const { text: text2, terminated } of readLines(path)) {
-    if (text2.trim() === "") continue;
+  for await (const { bytes, terminated } of readLines(path)) {
+    const text = bytes.toString("utf8");
+    if (text.trim() === "") continue;
     lines++;
     let record2 = null;
     try {
-      const parsed = JSON.parse(text2);
+      const parsed = JSON.parse(text);
       if (isObj(parsed)) record2 = parsed;
     } catch {
       record2 = null;
@@ -20596,7 +20900,7 @@ async function parseFile(path, fp) {
     if (!cwdSeen && typeof record2.cwd === "string" && record2.cwd !== "") {
       cwdSeen = true;
       const segments = record2.cwd.split(/[/\\]/).filter((s) => s !== "");
-      firstCwdBasename = segments[segments.length - 1] ?? null;
+      firstCwdBasename = safeBranch(segments[segments.length - 1]);
     }
     firstGitBranch ??= safeBranch(record2.gitBranch);
     if (version2 === null && typeof record2.version === "string" && record2.version !== "") {
@@ -20620,11 +20924,13 @@ async function parseFile(path, fp) {
         let usage = null;
         let speed = "standard";
         let webSearchRequests = 0;
+        let usageGaps = [];
         if (isObj(usageRaw)) {
-          usage = mapUsage(usageRaw, missing, unknownUsage);
+          const mapped = mapUsage(usageRaw, maps);
+          usage = mapped.tokens;
+          usageGaps = mapped.gaps;
+          webSearchRequests = mapped.webSearchRequests;
           if (typeof usageRaw.speed === "string" && usageRaw.speed !== "") speed = safeStat(usageRaw.speed);
-          const tool = usageRaw.server_tool_use;
-          if (isObj(tool) && isNum(tool.web_search_requests)) webSearchRequests = tool.web_search_requests;
         } else {
           bump(missing, "assistant.message.usage");
         }
@@ -20639,7 +20945,8 @@ async function parseFile(path, fp) {
             webSearchRequests,
             gitBranch: safeBranch(record2.gitBranch),
             isSidechain: record2.isSidechain === true,
-            toolCalls: []
+            toolCalls: [],
+            usageGaps
           },
           calls: [],
           firstUsage: canonicalJson(usageRaw),
@@ -20655,7 +20962,9 @@ async function parseFile(path, fp) {
         for (const block of content) {
           if (!isObj(block) || block.type !== "tool_use" || typeof block.name !== "string") continue;
           const toolUseId = typeof block.id === "string" && SAFE_ID.test(block.id) ? block.id : "";
-          if (toolUseId !== "") {
+          if (toolUseId === "") {
+            bump(missing, "tool_use.id");
+          } else {
             if (draft.toolIds.has(toolUseId)) continue;
             draft.toolIds.add(toolUseId);
           }
@@ -20691,12 +21000,18 @@ async function parseFile(path, fp) {
         }
       }
       const humanShape = typeof content === "string" || Array.isArray(content) && !hasResult;
-      if (humanShape && record2.isMeta !== true && record2.isCompactSummary !== true && ts !== null) {
-        humanTurns.push(ts);
+      if (humanShape && record2.isMeta !== true && record2.isCompactSummary !== true) {
+        if (ts === null) bump(missing, "user.timestamp");
+        else humanTurns.push(ts);
       }
     } else if (type === "system") {
-      if (record2.subtype === "turn_duration" && isNum(record2.durationMs)) turnDurationsMs.push(record2.durationMs);
-      else if (record2.subtype === "compact_boundary" && ts !== null) compactions.push(ts);
+      if (record2.subtype === "turn_duration") {
+        if (isCount(record2.durationMs)) turnDurationsMs.push(record2.durationMs);
+        else bump(missing, "system.durationMs");
+      } else if (record2.subtype === "compact_boundary") {
+        if (ts === null) bump(missing, "system.timestamp");
+        else compactions.push(ts);
+      }
     } else if (type === "cost-state") {
       const state = readCostState(record2);
       if (state === null) bump(missing, "cost-state.totalCostUSD");
@@ -20730,7 +21045,8 @@ async function parseFile(path, fp) {
       recordTypes: toRecord(recordTypes),
       missingFields: toRecord(missing),
       unknownUsageKeys: toRecord(unknownUsage),
-      usageMismatch
+      usageMismatch,
+      iterationTypes: toRecord(iterationTypes)
     }
   };
 }
@@ -20741,10 +21057,10 @@ function cleanTitle(raw) {
 }
 async function readTitle(path) {
   let title = null;
-  for await (const { text: text2 } of readLines(path)) {
-    if (!text2.includes('"ai-title"')) continue;
+  for await (const { bytes } of readLines(path)) {
+    if (!bytes.includes(AI_TITLE)) continue;
     try {
-      const parsed = JSON.parse(text2);
+      const parsed = JSON.parse(bytes.toString("utf8"));
       if (isObj(parsed) && parsed.type === "ai-title" && typeof parsed.aiTitle === "string") {
         const cleaned = cleanTitle(parsed.aiTitle);
         if (cleaned !== null) title = cleaned;
@@ -20761,234 +21077,6 @@ var claudeCodeAdapter = {
   readTitle
 };
 
-// src/report/common.ts
-var TokenCountsSchema = external_exports.object({
-  input: external_exports.number().int(),
-  output: external_exports.number().int(),
-  cache_read: external_exports.number().int(),
-  cache_write_5m: external_exports.number().int(),
-  cache_write_1h: external_exports.number().int()
-}).strict();
-var ResolvedSchema = external_exports.object({
-  input: external_exports.literal("current"),
-  session_id: external_exports.string(),
-  method: external_exports.enum(["env", "latest_in_project"])
-}).strict();
-var CostBasisSchema = external_exports.literal(COST_BASIS);
-
-// src/report/compare.ts
-var StatSchema = external_exports.object({
-  mean: external_exports.number().nullable(),
-  median: external_exports.number().nullable(),
-  min: external_exports.number().nullable(),
-  max: external_exports.number().nullable()
-}).strict();
-var SideSchema = external_exports.object({
-  sessions: external_exports.number().int(),
-  session_ids: external_exports.array(external_exports.string()),
-  cost_usd: StatSchema,
-  responses: StatSchema,
-  tool_calls: StatSchema,
-  cache_hit_rate: StatSchema,
-  subagent_share: StatSchema,
-  loop_findings: StatSchema
-}).strict();
-var DeltaSchema = external_exports.object({ mean_abs: external_exports.number().nullable(), median_abs: external_exports.number().nullable(), mean_pct: external_exports.number().nullable() }).strict();
-var CompareSchema = external_exports.object({
-  a: SideSchema,
-  b: SideSchema,
-  delta: external_exports.object({
-    cost_usd: DeltaSchema,
-    responses: DeltaSchema,
-    tool_calls: DeltaSchema,
-    cache_hit_rate: DeltaSchema,
-    subagent_share: DeltaSchema,
-    loop_findings: DeltaSchema
-  }).strict(),
-  caveat: external_exports.string().nullable(),
-  cost_complete: external_exports.boolean(),
-  unpriced_models: external_exports.array(external_exports.string()),
-  resolved: external_exports.array(ResolvedSchema),
-  cost_basis: CostBasisSchema,
-  warnings: external_exports.array(external_exports.string())
-}).strict();
-var rounder = (decimals) => {
-  const f = 10 ** decimals;
-  return (x) => x === null ? null : Math.round(x * f) / f;
-};
-var round6 = rounder(6);
-var round4 = rounder(4);
-
-// src/report/detect-loops.ts
-var DetectLoopsSchema = external_exports.object({
-  session_id: external_exports.string(),
-  resolved: ResolvedSchema.nullable(),
-  params: external_exports.object({
-    min_repeats: external_exports.number().int(),
-    window: external_exports.number().int(),
-    include_subagents: external_exports.boolean()
-  }).strict(),
-  findings: external_exports.array(
-    external_exports.object({
-      rule: external_exports.enum(["R1", "R2", "R3"]),
-      tool: external_exports.string(),
-      fingerprint: external_exports.string().nullable(),
-      count: external_exports.number().int(),
-      first: external_exports.number().int(),
-      last: external_exports.number().int(),
-      transcript: external_exports.string(),
-      wasted_usd: external_exports.number()
-    }).strict()
-  ),
-  findings_total: external_exports.number().int(),
-  wasted_usd_total: external_exports.number(),
-  calls_analysed: external_exports.number().int(),
-  cost_complete: external_exports.boolean(),
-  unpriced_models: external_exports.array(external_exports.string()),
-  next_cursor: external_exports.string().nullable(),
-  truncated_by_size: external_exports.boolean(),
-  cost_basis: CostBasisSchema,
-  warnings: external_exports.array(external_exports.string())
-}).strict();
-
-// src/report/session-cost.ts
-var nullableUsd = external_exports.number().nullable();
-var nullableRatio = external_exports.number().nullable();
-var SessionCostSchema = external_exports.object({
-  session_id: external_exports.string(),
-  resolved: ResolvedSchema.nullable(),
-  project: external_exports.string().nullable(),
-  branch: external_exports.string().nullable(),
-  branch_count: external_exports.number().int(),
-  title: external_exports.string().nullable().optional(),
-  start: external_exports.string().nullable(),
-  end: external_exports.string().nullable(),
-  wall_minutes: external_exports.number().nullable(),
-  active_minutes: external_exports.number(),
-  human_turns: external_exports.number().int(),
-  include_subagents: external_exports.boolean(),
-  cost_usd: external_exports.number(),
-  cost_complete: external_exports.boolean(),
-  unpriced_models: external_exports.array(external_exports.string()),
-  tokens: TokenCountsSchema,
-  models: external_exports.array(
-    external_exports.object({
-      model: external_exports.string(),
-      responses: external_exports.number().int(),
-      unpriced_responses: external_exports.number().int(),
-      tokens: TokenCountsSchema,
-      cost_usd: nullableUsd
-    }).strict()
-  ),
-  main: external_exports.object({ responses: external_exports.number().int(), cost_usd: external_exports.number(), share: nullableRatio }).strict(),
-  subagents: external_exports.array(
-    external_exports.object({
-      agent_id: external_exports.string(),
-      agent_type: external_exports.string().nullable(),
-      model: external_exports.string().nullable(),
-      spawn_depth: external_exports.number().int().nullable(),
-      responses: external_exports.number().int(),
-      cost_usd: external_exports.number(),
-      share: nullableRatio
-    }).strict()
-  ),
-  subagents_other: external_exports.object({ count: external_exports.number().int(), responses: external_exports.number().int(), cost_usd: external_exports.number(), share: nullableRatio }).strict().nullable(),
-  cache: external_exports.object({
-    hit_rate: nullableRatio,
-    write_cost_usd: external_exports.number(),
-    write_cost_share: nullableRatio,
-    write_5m_tokens: external_exports.number().int(),
-    write_1h_tokens: external_exports.number().int()
-  }).strict(),
-  top_tools: external_exports.array(external_exports.object({ name: external_exports.string(), calls: external_exports.number().int(), errors: external_exports.number().int() }).strict()),
-  compactions: external_exports.number().int(),
-  reconciliation: external_exports.object({
-    computed_usd: external_exports.number(),
-    reported_usd: external_exports.number(),
-    coverage: external_exports.number(),
-    status: external_exports.enum(["ok", "partial", "mismatch"])
-  }).strict().nullable(),
-  shared_responses: external_exports.number().int(),
-  cost_basis: CostBasisSchema,
-  warnings: external_exports.array(external_exports.string())
-}).strict();
-
-// src/report/list-sessions.ts
-var ListRowSchema = external_exports.object({
-  session_id: external_exports.string(),
-  project: external_exports.string().nullable(),
-  branch: external_exports.string().nullable(),
-  branch_count: external_exports.number().int(),
-  title: external_exports.string().nullable().optional(),
-  start: external_exports.string().nullable(),
-  wall_minutes: external_exports.number().nullable(),
-  active_minutes: external_exports.number(),
-  models: external_exports.array(external_exports.string()),
-  cost_usd: external_exports.number(),
-  branch_cost_usd: external_exports.number().optional(),
-  cost_complete: external_exports.boolean(),
-  coverage_status: external_exports.enum(["ok", "partial", "mismatch", "none"]),
-  subagents: external_exports.number().int(),
-  loop_findings: external_exports.number().int()
-}).strict();
-var ListTotalsSchema = external_exports.object({
-  sessions: external_exports.number().int(),
-  cost_usd: external_exports.number(),
-  cost_complete: external_exports.boolean(),
-  unpriced_models: external_exports.array(external_exports.string()),
-  tokens: TokenCountsSchema,
-  cache_hit_rate: external_exports.number().nullable(),
-  subagent_share: external_exports.number().nullable()
-}).strict();
-var ListSessionsSchema = external_exports.object({
-  rows: external_exports.array(ListRowSchema),
-  totals: ListTotalsSchema,
-  next_cursor: external_exports.string().nullable(),
-  truncated_by_size: external_exports.boolean(),
-  cost_basis: CostBasisSchema,
-  warnings: external_exports.array(external_exports.string())
-}).strict();
-var E_DATE = "since and until must be ISO dates such as 2026-12-01 or 2026-12-01T10:00:00Z.";
-
-// src/tools/register.ts
-var MAX_IDS_PER_SIDE = 20;
-function text(name, max) {
-  const message = `${name} must be a string of 1 to ${max} characters`;
-  return external_exports.string({ error: message }).min(1, { error: message }).max(max, { error: message });
-}
-function integer2(name, min, max, fallback) {
-  const message = `${name} must be an integer from ${min} to ${max}`;
-  return external_exports.number({ error: message }).int({ error: message }).min(min, { error: message }).max(max, { error: message }).default(fallback);
-}
-var sessionId = text("session_id", 100).describe('A session id, a unique prefix of 6 or more characters, or "current".');
-var includeSubagents = external_exports.boolean({ error: "include_subagents must be true or false" }).default(true).describe("Count subagent transcripts as part of the session.");
-var cursorMessage = "cursor must be the next_cursor string of a previous call";
-var cursor = external_exports.string({ error: cursorMessage }).max(200, { error: cursorMessage }).optional().describe("next_cursor of the previous page of the same query.");
-function idList(name) {
-  const message = `${name} must be a list of 1 to ${MAX_IDS_PER_SIDE} session ids`;
-  return external_exports.array(text("each session id", 100), { error: message }).min(1, { error: message }).max(MAX_IDS_PER_SIDE, { error: message }).describe('Session ids, unique prefixes of 6 or more characters, or "current".');
-}
-var listShape = {
-  project: text("project", 200).optional().describe("Project name (last folder of the working directory) or its label."),
-  branch: text("branch", 200).optional().describe("Git branch or its label; totals then count only responses on it."),
-  since: external_exports.string({ error: E_DATE }).optional().describe("Sessions starting at or after this ISO date or time."),
-  until: external_exports.string({ error: E_DATE }).optional().describe("Sessions starting before this ISO time, or on or before this date."),
-  sort_by: external_exports.enum(["cost", "start", "duration"], { error: "sort_by must be cost, start or duration" }).default("start").describe("Newest, costliest or longest first."),
-  limit: integer2("limit", 1, 100, 20),
-  cursor
-};
-var loopsShape = {
-  session_id: sessionId,
-  min_repeats: integer2("min_repeats", 2, 50, 3),
-  window: integer2("window", 2, 200, 15).describe("Window size in tool calls."),
-  include_subagents: includeSubagents,
-  cursor
-};
-var compareShape = { a_session_ids: idList("a_session_ids"), b_session_ids: idList("b_session_ids") };
-function isFsError(error62) {
-  return typeof error62 === "object" && error62 !== null && typeof error62.code === "string";
-}
-
 // src/version.ts
 var VERSION = "0.1.0";
 
@@ -21003,6 +21091,7 @@ var KNOWN_RECORD_TYPES = [
   "api-request",
   "api-request-blob",
   "api-request-shape",
+  "api-request-route",
   "mode",
   "permission-mode",
   "last-prompt",
@@ -21027,7 +21116,7 @@ var KNOWN_RECORD_PREFIXES = ["file-history-"];
 var bump2 = (m, key, by = 1) => {
   m.set(key, (m.get(key) ?? 0) + by);
 };
-var sortedRecord = (m) => Object.fromEntries([...m].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+var sortedRecord = (m) => Object.fromEntries([...m].sort(([a], [b]) => byString(a, b)));
 var mergeInto = (m, from) => {
   for (const [key, n] of Object.entries(from)) bump2(m, key, n);
 };
@@ -21040,10 +21129,12 @@ function median(sorted) {
   const value = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
   return ratio(value);
 }
+var baseModel = (model) => model.replace(/-\d{8}$/, "");
 function addUsage(into, from) {
   into.input += from.inputTokens;
   into.output += from.outputTokens;
   into.cacheRead += from.cacheReadInputTokens;
+  into.webSearch += from.webSearchRequests;
   into.costUSD += from.costUSD;
   if (from.cacheCreationEphemeral5mInputTokens !== null || from.cacheCreationEphemeral1hInputTokens !== null) {
     into.write5m += from.cacheCreationEphemeral5mInputTokens ?? 0;
@@ -21052,7 +21143,14 @@ function addUsage(into, from) {
     into.write5m += from.cacheCreationInputTokens;
   }
 }
-function priceCheck(model, acc, table) {
+function priceCheck(model, acc, table, special, tier2) {
+  const check2 = priceCheckBase(model, acc, table, tier2);
+  const notes = check2.note === null ? [] : [check2.note];
+  if (special !== void 0 && special.speed > 0) notes.push(`transcripts show ${special.speed} non-standard speed responses`);
+  if (special !== void 0 && special.geo > 0) notes.push(`transcripts show ${special.geo} non-global geo responses`);
+  return { ...check2, note: notes.length === 0 ? null : notes.join("; ") };
+}
+function priceCheckBase(model, acc, table, tier2) {
   const entry = lookupModel(table, model);
   const base = { model, known: entry !== null, verified: entry === null ? null : entry.verified, sessions: acc.sessions };
   if (entry === null) return { ...base, ratio: null, note: "unknown model" };
@@ -21071,20 +21169,26 @@ function priceCheck(model, acc, table) {
       cache_write_1h: acc.write1h
     },
     speed: "standard",
-    webSearchRequests: 0,
+    webSearchRequests: acc.webSearch,
     gitBranch: null,
     isSidechain: false,
-    toolCalls: []
+    toolCalls: [],
+    usageGaps: []
   };
   const cost = priceResponse(event, flatTable);
   if (cost.nano === null) {
     return { ...base, ratio: null, note: `missing price for ${cost.unpricedCategory ?? "unknown"}` };
   }
+  if (cost.unpricedWebSearch > 0) return { ...base, ratio: null, note: "missing price for web search" };
   if (!(acc.costUSD > 0)) return { ...base, ratio: null, note: "no reported cost" };
+  const reportedNano = acc.costUSD * 1e9;
+  if (entry.tiers === void 0 || entry.tiers.length === 0) return { ...base, ratio: ratio(cost.nano / reportedNano), note: null };
+  const above = tier2?.responses ?? 0;
+  const withTiers = ratio((cost.nano + (tier2?.surchargeNano ?? 0)) / reportedNano);
   return {
     ...base,
-    ratio: ratio(cost.nano / (acc.costUSD * 1e9)),
-    note: entry.tiers !== void 0 && entry.tiers.length > 0 ? "tiered: base prices used" : null
+    ratio: ratio(cost.nano / reportedNano),
+    note: `tiered: base prices used; ${above} responses above a tier threshold; ratio with their tier surcharge ${withTiers}`
   };
 }
 function buildDoctorReport(ledger, table) {
@@ -21092,8 +21196,12 @@ function buildDoctorReport(ledger, table) {
   const types = /* @__PURE__ */ new Map();
   const missing = /* @__PURE__ */ new Map();
   const usageKeys = /* @__PURE__ */ new Map();
+  const iterationTypes = /* @__PURE__ */ new Map();
   const unpriced = /* @__PURE__ */ new Map();
   const models = /* @__PURE__ */ new Map();
+  const gaps = /* @__PURE__ */ new Map();
+  const special = /* @__PURE__ */ new Map();
+  const tiered = /* @__PURE__ */ new Map();
   let total = 0;
   let malformed = 0;
   let truncated = 0;
@@ -21111,11 +21219,24 @@ function buildDoctorReport(ledger, table) {
       mergeInto(types, s.stats.recordTypes);
       mergeInto(missing, s.stats.missingFields);
       mergeInto(usageKeys, s.stats.unknownUsageKeys);
+      mergeInto(iterationTypes, s.stats.iterationTypes);
     }
     const responses = allResponses(session, true);
     for (const r of responses) {
       const key = priceResponse(r, table).unpricedKey;
       if (key !== null) bump2(unpriced, key);
+      if (r.usageGaps.length > 0) {
+        const perModel = gaps.get(r.model) ?? /* @__PURE__ */ new Map();
+        for (const gap of r.usageGaps) bump2(perModel, gap);
+        gaps.set(r.model, perModel);
+      }
+      const geo = r.usageGaps.includes("geo_non_global");
+      if (r.speed !== "standard" || geo) {
+        const entry = special.get(baseModel(r.model)) ?? { speed: 0, geo: 0 };
+        if (r.speed !== "standard") entry.speed += 1;
+        if (geo) entry.geo += 1;
+        special.set(baseModel(r.model), entry);
+      }
     }
     const cs = session.main.summary.costState;
     const result = reconcile(sumResponses(responses, table).nano, cs);
@@ -21125,8 +21246,28 @@ function buildDoctorReport(ledger, table) {
       coverages.push(result.coverage);
     }
     if (cs !== null) {
+      const named = new Set(Object.keys(cs.modelUsage).map(baseModel));
+      for (const r of responses) {
+        if (r.usage === null || r.speed !== "standard" || !named.has(baseModel(r.model))) continue;
+        const entry = lookupModel(table, r.model);
+        const surcharge = entry === null ? null : tierSurchargeNano(entry, r.usage);
+        if (surcharge === null) continue;
+        const t = tiered.get(baseModel(r.model)) ?? { responses: 0, surchargeNano: 0 };
+        t.responses += 1;
+        t.surchargeNano += surcharge;
+        tiered.set(baseModel(r.model), t);
+      }
       for (const [model, usage] of Object.entries(cs.modelUsage)) {
-        const acc = models.get(model) ?? { sessions: 0, input: 0, output: 0, cacheRead: 0, write5m: 0, write1h: 0, costUSD: 0 };
+        const acc = models.get(model) ?? {
+          sessions: 0,
+          input: 0,
+          output: 0,
+          cacheRead: 0,
+          write5m: 0,
+          write1h: 0,
+          webSearch: 0,
+          costUSD: 0
+        };
         acc.sessions += 1;
         addUsage(acc, usage);
         models.set(model, acc);
@@ -21153,6 +21294,13 @@ function buildDoctorReport(ledger, table) {
     missing_fields: sortedRecord(missing),
     unknown_usage_keys: sortedRecord(usageKeys),
     usage_mismatch_lines: mismatch,
+    iteration_types: sortedRecord(iterationTypes),
+    usage_incomplete: Object.fromEntries(
+      [...gaps.keys()].sort(byString).map((model) => {
+        const counts2 = gaps.get(model);
+        return [model, Object.fromEntries(USAGE_GAPS.filter((g) => counts2.has(g)).map((g) => [g, counts2.get(g)]))];
+      })
+    ),
     reconciliation: {
       sessions: ledger.sessions.length,
       ...rec,
@@ -21160,7 +21308,9 @@ function buildDoctorReport(ledger, table) {
       coverage_median: median(coverages),
       coverage_max: coverages.length === 0 ? null : coverages[coverages.length - 1]
     },
-    price_check: [...models.keys()].sort((a, b) => a < b ? -1 : a > b ? 1 : 0).map((model) => priceCheck(model, models.get(model), table)),
+    price_check: [...models.keys()].sort(byString).map(
+      (model) => priceCheck(model, models.get(model), table, special.get(baseModel(model)), tiered.get(baseModel(model)))
+    ),
     unpriced_in_transcripts: sortedRecord(unpriced)
   };
 }
@@ -21189,6 +21339,10 @@ function formatDoctor(r) {
   facts("missing_field", r.missing_fields);
   facts("unknown_usage_key", r.unknown_usage_keys);
   fact("usage_mismatch_lines", r.usage_mismatch_lines);
+  facts("iteration_type", r.iteration_types);
+  for (const [model, counts2] of Object.entries(r.usage_incomplete)) {
+    for (const [gap, n] of Object.entries(counts2)) lines.push(`usage_incomplete ${model} ${gap} ${n}`);
+  }
   fact("sessions", r.reconciliation.sessions);
   fact("with_cost_state", r.reconciliation.with_cost_state);
   fact("reconciliation_ok", r.reconciliation.ok);
@@ -21206,10 +21360,11 @@ function formatDoctor(r) {
   return `${lines.join("\n")}
 `;
 }
-var USAGE = "Usage: node dist/cli.js doctor [--json]\nPrints counts only (no paths, titles or transcript text); reads AGENT_LEDGER_CLAUDE_DIR (default ~/.claude).\n";
+var USAGE = "Usage: node dist/cli.js doctor [--json]\nPrints counts only (no paths, titles or transcript text); reads AGENT_LEDGER_CLAUDE_DIR, else CLAUDE_CONFIG_DIR, else ~/.claude.\n";
 async function runDoctor(io) {
   const config2 = loadConfig(io.env, io.cwd, io.homedir);
   const logger = createStderrLogger((line) => io.err(line));
+  if (config2.relativePathsIgnored > 0) logger.event("relative_path_ignored", { count: config2.relativePathsIgnored });
   const adapter = claudeCodeAdapter;
   const fp = createFingerprinter(await loadOrCreateSalt(config2.configDir, logger));
   const pricing = await loadPricing(parsePricing(pricing_default), config2.pricingOverridePath);
@@ -21245,15 +21400,16 @@ async function runCli(argv, io) {
 }
 
 // src/bin/cli.ts
-var fail2 = (error62) => {
+var fail = (error62) => {
   try {
     process.stderr.write(failureLine(error62));
   } catch {
   }
   process.exit(1);
 };
-process.on("uncaughtException", fail2);
-process.on("unhandledRejection", fail2);
+process.stderr.on("error", () => void 0);
+process.on("uncaughtException", fail);
+process.on("unhandledRejection", fail);
 process.exitCode = await runCli(process.argv.slice(2), {
   env: process.env,
   cwd: process.cwd(),

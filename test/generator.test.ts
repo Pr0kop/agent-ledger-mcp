@@ -1,6 +1,6 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { writeFixture, type FixtureSpec, type SessionSpec, type Step } from '../eval/generator.js';
 
@@ -75,6 +75,17 @@ describe('generator', () => {
       speed: 'standard',
       service_tier: 'standard',
       server_tool_use: { web_search_requests: 2, web_fetch_requests: 0 },
+      iterations: [
+        {
+          type: 'message',
+          input_tokens: 100,
+          output_tokens: 50,
+          cache_read_input_tokens: 7,
+          cache_creation_input_tokens: 7,
+          cache_creation: { ephemeral_5m_input_tokens: 3, ephemeral_1h_input_tokens: 4 },
+        },
+      ],
+      inference_geo: 'global',
     });
     expect(msgs.map((m) => m.content.map((b) => b.type))).toEqual([['thinking'], ['text'], ['tool_use'], ['tool_use']]);
     const tools = msgs.slice(2).map((m) => m.content[0]!);
@@ -319,6 +330,34 @@ describe('generator', () => {
     expect(statSync(fx.sessions[1]!.mainPath).mtime.toISOString()).toBe('2026-11-02T00:00:01.000Z');
   });
 
+  it('sets a subagent file mtime from its last record', async () => {
+    const fx = await writeFixture(tmp(), {
+      seed: 6,
+      sessions: [
+        {
+          id: 'sess-s',
+          start: '2026-11-03T00:00:00.000Z',
+          main: [{ human: 'string' }],
+          subagents: [{ id: 'sub1', agentType: 'Explore', model: 'm', steps: [{ response: { model: 'm' } }, { human: 'string' }, { human: 'string' }] }],
+        },
+      ],
+    });
+    const subPath = join(dirname(fx.sessions[0]!.mainPath), 'sess-s', 'subagents', 'agent-sub1.jsonl');
+    const last = readJsonl(subPath).at(-1)!;
+    // The subagent clock starts one step after the session and advances one step per record.
+    expect(last.timestamp).toBe('2026-11-03T00:00:03.000Z');
+    expect(statSync(subPath).mtime.toISOString()).toBe(last.timestamp);
+  });
+
+  it('writes a <synthetic> response like any other, with its usage', async () => {
+    const fx = await writeFixture(tmp(), session([{ response: { model: '<synthetic>', usage: { input: 0, output: 0 } } }]));
+    const lines = readJsonl(fx.sessions[0]!.mainPath).filter((r) => r.type === 'assistant');
+    expect(lines).toHaveLength(1);
+    const message = lines[0]!.message as { model: string; usage: { input_tokens: number; output_tokens: number } };
+    expect(message.model).toBe('<synthetic>');
+    expect(message.usage).toMatchObject({ input_tokens: 0, output_tokens: 0 });
+  });
+
   it('advances the clock by 1000 ms per step and by wait ms in addition', async () => {
     const fx = await writeFixture(tmp(), session([{ human: 'string' }, { wait: 5000 }, { human: 'string' }]));
     const recs = readJsonl(fx.sessions[0]!.mainPath).filter((r) => r.timestamp !== undefined);
@@ -346,6 +385,51 @@ describe('generator', () => {
     const recs = lines.slice(0, -1).map((l) => JSON.parse(l) as Record<string, unknown>);
     const withUuid = recs.filter((r) => r.type !== 'last-prompt' && typeof r.uuid === 'string');
     expect(recs[0]!.leafUuid).toBe(withUuid[withUuid.length - 1]!.uuid);
+  });
+
+  it('plants and records canaries in truncated, malformed, compact, meta and unknown steps, each found in the files', async () => {
+    const root = tmp();
+    const fx = await writeFixture(root, {
+      seed: 10,
+      sessions: [
+        {
+          main: [{ compact: true }, { meta: true }, { unknown: 'weird-type' }, { malformed: true }, { truncated: true }],
+        },
+      ],
+    });
+    const raw = readFileSync(fx.sessions[0]!.mainPath, 'utf8');
+    const texts = fx.canaries.filter((c) => c.kind === 'text').map((c) => c.value);
+    // One per step: compact summary, meta, unknown, malformed, truncated.
+    expect(texts).toHaveLength(5);
+    for (const value of texts) expect(raw).toContain(value);
+    const all = listFiles(root).map((f) => readFileSync(f, 'utf8')).join('\n');
+    for (const c of fx.canaries) expect(all).toContain(c.value);
+    const tail = raw.slice(raw.lastIndexOf('\n') + 1);
+    expect(tail).toContain(texts[4]!);
+    // The truncated line carries no cwd or branch, so no canary is planted that the cut could remove.
+    expect(tail).not.toContain('"cwd"');
+    expect(tail).not.toContain('"gitBranch"');
+  });
+
+  it('rejects a truncated step that is not last, and a response with nothing in it', async () => {
+    await expect(writeFixture(tmp(), session([{ truncated: true }, { human: 'string' }]))).rejects.toThrow(
+      'a truncated step must be the last step of its transcript',
+    );
+    await expect(writeFixture(tmp(), session([{ response: { model: 'm', text: false } }]))).rejects.toThrow(
+      'a response needs text, thinking or a tool call',
+    );
+    // text: false is fine with thinking or a tool call.
+    await expect(writeFixture(tmp(), session([{ response: { model: 'm', text: false, thinking: true } }]))).resolves.toBeDefined();
+    await expect(writeFixture(tmp(), session([{ response: { model: 'm', text: false, tools: [{ name: 'Read' }] } }]))).resolves.toBeDefined();
+  });
+
+  it('writes an empty title as a title record without recording it as a canary', async () => {
+    const fx = await writeFixture(tmp(), session([{ human: 'string' }], { title: '' }));
+    const t = readJsonl(fx.sessions[0]!.mainPath).find((r) => r.type === 'ai-title');
+    expect(t?.aiTitle).toBe('');
+    expect(fx.canaries.filter((c) => c.kind === 'title')).toEqual([]);
+    const none = await writeFixture(tmp(), session([{ human: 'string' }], { title: false }));
+    expect(readJsonl(none.sessions[0]!.mainPath).find((r) => r.type === 'ai-title')).toBeUndefined();
   });
 
   it('writes the ai-title record after the first step and keeps a given title verbatim', async () => {

@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { writeFixture, type FixtureResult, type FixtureSpec, type Step } from '../eval/generator.js';
 import { createFingerprinter } from '../src/fingerprint.js';
@@ -55,7 +55,8 @@ describe('claude code parser', () => {
     expect(claudeCodeAdapter.name).toBe('claude-code');
     expect(claudeCodeAdapter.version).toBe(PARSER_VERSION);
     expect(USAGE_KEYS).toContain('server_tool_use');
-    expect(MISSING_FIELD_KEYS).toHaveLength(11);
+    expect(USAGE_KEYS).toEqual(expect.arrayContaining(['iterations', 'inference_geo']));
+    expect(MISSING_FIELD_KEYS).toHaveLength(16);
   });
 
   it('deduplicates usage by message.id within a file', async () => {
@@ -169,7 +170,7 @@ describe('claude code parser', () => {
             usage: {
               input_tokens: 4,
               speed: 'fast',
-              inference_geo: 'x',
+              brand_new: 'x',
               cache_creation: { ephemeral_5m_input_tokens: 0, ephemeral_1h_input_tokens: 0, ephemeral_9h_input_tokens: 1 },
               server_tool_use: { web_search_requests: 3, web_fetch_requests: 0, mcp_requests: 1 },
             },
@@ -187,10 +188,238 @@ describe('claude code parser', () => {
       'usage.cache_creation_input_tokens': 1,
     });
     expect(summary.stats.unknownUsageKeys).toEqual({
-      inference_geo: 1,
+      brand_new: 1,
       'cache_creation.ephemeral_9h_input_tokens': 1,
       'server_tool_use.mcp_requests': 1,
     });
+  });
+
+  it('counts a token or web search count above 1e9 as missing, so sums over responses stay exact', async () => {
+    const summary = await parseText(
+      lines(
+        assistantLine(
+          {},
+          {
+            usage: {
+              ...usage,
+              input_tokens: 1e9 + 1,
+              output_tokens: 1e9,
+              cache_read_input_tokens: 2 ** 52,
+              cache_creation_input_tokens: 1e9 + 1,
+              cache_creation: { ephemeral_5m_input_tokens: 1e9 + 1, ephemeral_1h_input_tokens: 0 },
+              server_tool_use: { web_search_requests: 1e9 + 1 },
+            },
+          },
+        ),
+      ),
+    );
+    expect(summary.responses[0]!.usage).toEqual({ input: 0, output: 1e9, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0 });
+    expect(summary.responses[0]!.webSearchRequests).toBe(0);
+    expect(summary.responses[0]!.usageGaps).toEqual(['usage_count_invalid']);
+    expect(summary.stats.missingFields).toEqual({
+      'usage.input_tokens': 1,
+      'usage.cache_read_input_tokens': 1,
+      'usage.cache_creation_input_tokens': 1,
+      'usage.server_tool_use.web_search_requests': 1,
+    });
+  });
+
+  it('knows output_tokens_details as a breakdown of output_tokens, and keeps fallback_credit unknown', async () => {
+    const summary = await parseText(
+      lines(
+        assistantLine(
+          {},
+          { usage: { ...usage, output_tokens: 50, output_tokens_details: { thinking_tokens: 30 }, fallback_credit: 1 } },
+        ),
+      ),
+    );
+    // The 30 thinking tokens are part of the 50 output tokens, not added to them.
+    expect(summary.responses[0]!.usage).toMatchObject({ input: 10, output: 50 });
+    expect(summary.stats.unknownUsageKeys).toEqual({ fallback_credit: 1 });
+    expect(USAGE_KEYS).toContain('output_tokens_details');
+    expect(USAGE_KEYS).not.toContain('fallback_credit');
+  });
+
+  it('keeps the known prefix of a long dotted usage key and checks only its last part', async () => {
+    const long = 'ephemeral_24h_input_tokens_and_some_more_text';
+    const summary = await parseText(
+      lines(
+        assistantLine(
+          {},
+          {
+            usage: {
+              ...usage,
+              cache_creation: { ...usage.cache_creation, ephemeral_24h_input_tokens: 0, [long]: 0 },
+              server_tool_use: { web_search_requests: 0, 'bad key': 1 },
+            },
+          },
+        ),
+      ),
+    );
+    expect(summary.stats.unknownUsageKeys).toEqual({
+      'cache_creation.ephemeral_24h_input_tokens': 1,
+      'cache_creation.(other)': 1,
+      'server_tool_use.(other)': 1,
+    });
+  });
+
+  describe('usage gaps', () => {
+    const tokensOf = (u: Record<string, unknown>) => ({
+      input_tokens: u.input_tokens,
+      output_tokens: u.output_tokens,
+      cache_read_input_tokens: u.cache_read_input_tokens,
+      cache_creation_input_tokens: u.cache_creation_input_tokens,
+      cache_creation: u.cache_creation,
+    });
+    const real = { ...usage, cache_read_input_tokens: 300, cache_creation_input_tokens: 40, cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 0 } };
+    const message = { type: 'message', ...tokensOf(real) };
+    async function gapsOf(u: Record<string, unknown>): Promise<FileSummary> {
+      return parseText(lines(assistantLine({}, { usage: u })));
+    }
+
+    it("today's shape (one message entry equal to the usage, geo global) has no gap", async () => {
+      const summary = await gapsOf({ ...real, iterations: [message], inference_geo: 'global' });
+      expect(summary.responses[0]!.usageGaps).toEqual([]);
+      expect(summary.responses[0]!.usage).toEqual({ input: 10, output: 5, cache_read: 300, cache_write_5m: 40, cache_write_1h: 0 });
+      expect(summary.stats.iterationTypes).toEqual({ message: 1 });
+      expect(summary.stats.unknownUsageKeys).toEqual({});
+      expect(summary.stats.missingFields).toEqual({});
+    });
+
+    it('has no gap without iterations or geo, or with an empty iterations list', async () => {
+      expect((await gapsOf(real)).responses[0]!.usageGaps).toEqual([]);
+      const empty = await gapsOf({ ...real, iterations: [], inference_geo: null });
+      expect(empty.responses[0]!.usageGaps).toEqual([]);
+      expect(empty.stats.iterationTypes).toEqual({});
+    });
+
+    it('flags more than one iteration and a type other than message', async () => {
+      const compaction = { type: 'compaction', input_tokens: 150000, output_tokens: 3000 };
+      const summary = await gapsOf({ ...real, iterations: [compaction, message] });
+      expect(summary.responses[0]!.usageGaps).toEqual(['iterations_multi', 'iterations_other_type']);
+      expect(summary.stats.iterationTypes).toEqual({ compaction: 1, message: 1 });
+      expect(summary.responses[0]!.usage!.input).toBe(10);
+    });
+
+    it('flags two message iterations as multi only', async () => {
+      const summary = await gapsOf({ ...real, iterations: [message, message] });
+      expect(summary.responses[0]!.usageGaps).toEqual(['iterations_multi']);
+      expect(summary.stats.iterationTypes).toEqual({ message: 2 });
+    });
+
+    it('flags a single entry of another type, and keeps entry type names safe', async () => {
+      const odd = await gapsOf({ ...real, iterations: [{ ...message, type: 'x'.repeat(41) }] });
+      expect(odd.responses[0]!.usageGaps).toEqual(['iterations_other_type']);
+      expect(odd.stats.iterationTypes).toEqual({ '(other)': 1 });
+      const untyped = await gapsOf({ ...real, iterations: [7] });
+      expect(untyped.responses[0]!.usageGaps).toEqual(['iterations_other_type']);
+      expect(untyped.stats.iterationTypes).toEqual({ '(none)': 1 });
+    });
+
+    it('flags a single message entry whose token counts differ from the usage', async () => {
+      for (const key of ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens']) {
+        const summary = await gapsOf({ ...real, iterations: [{ ...message, [key]: 999 }] });
+        expect(summary.responses[0]!.usageGaps).toEqual(['iterations_mismatch']);
+      }
+      // A field the entry leaves out is not compared.
+      const partial: Record<string, unknown> = { ...message };
+      delete partial.cache_creation_input_tokens;
+      expect((await gapsOf({ ...real, iterations: [partial] })).responses[0]!.usageGaps).toEqual([]);
+    });
+
+    it('flags a usage count it rejects (not a whole number from 0 to 1e9), but not one that is absent or null', async () => {
+      const rejected: Record<string, unknown>[] = [
+        { ...real, input_tokens: 1.5 },
+        { ...real, output_tokens: -1 },
+        { ...real, cache_read_input_tokens: 1e9 + 1 },
+        { ...real, cache_creation_input_tokens: '40' },
+        { ...real, cache_creation: { ...real.cache_creation, ephemeral_1h_input_tokens: 2.5 } },
+        { ...real, server_tool_use: { web_search_requests: -3 } },
+      ];
+      for (const u of rejected) {
+        const summary = await gapsOf(u);
+        expect(summary.responses[0]!.usageGaps, JSON.stringify(u)).toEqual(['usage_count_invalid']);
+      }
+      const absent: Record<string, unknown> = { ...real };
+      delete absent.input_tokens;
+      for (const u of [absent, { ...real, input_tokens: null }]) {
+        const summary = await gapsOf(u);
+        expect(summary.responses[0]!.usageGaps).toEqual([]);
+        expect(summary.stats.missingFields['usage.input_tokens']).toBe(1);
+      }
+      // A count inside an iterations entry is only compared, never priced.
+      expect((await gapsOf({ ...real, iterations: [{ ...message, input_tokens: 1.5 }] })).responses[0]!.usageGaps).toEqual([]);
+    });
+
+    it('flags an inference geo other than global', async () => {
+      for (const geo of ['us', '', 'GLOBAL']) {
+        expect((await gapsOf({ ...real, inference_geo: geo })).responses[0]!.usageGaps).toEqual(['geo_non_global']);
+      }
+      expect((await gapsOf({ ...real, inference_geo: 7 })).responses[0]!.usageGaps).toEqual([]);
+    });
+
+    it('flags tokens in an unknown ephemeral cache tier and folds them into 5 minute writes', async () => {
+      const summary = await gapsOf({
+        ...real,
+        cache_creation_input_tokens: 100,
+        cache_creation: { ephemeral_5m_input_tokens: 40, ephemeral_1h_input_tokens: 0, ephemeral_24h_input_tokens: 60 },
+      });
+      expect(summary.responses[0]!.usageGaps).toEqual(['cache_tier_unknown']);
+      expect(summary.responses[0]!.usage).toMatchObject({ cache_write_5m: 100, cache_write_1h: 0 });
+      expect(summary.stats.missingFields['usage.cache_creation.split']).toBe(1);
+      const zero = await gapsOf({ ...real, cache_creation: { ...real.cache_creation, ephemeral_24h_input_tokens: 0, other_tokens: 5 } });
+      expect(zero.responses[0]!.usageGaps).toEqual([]);
+    });
+
+    it('reads the gaps from the first line of a message only', async () => {
+      const summary = await parseText(
+        lines(assistantLine({}, { usage: real }), assistantLine({}, { usage: { ...real, inference_geo: 'us' } })),
+      );
+      expect(summary.responses[0]!.usageGaps).toEqual([]);
+      expect(summary.stats.usageMismatch).toBe(1);
+    });
+  });
+
+  it('counts token, web search and duration values that are not non-negative safe integers as missing', async () => {
+    for (const bad of [1.5, -1, 1e300, '7', null]) {
+      const summary = await parseText(
+        lines(
+          assistantLine(
+            {},
+            {
+              usage: {
+                input_tokens: bad,
+                output_tokens: bad,
+                cache_read_input_tokens: bad,
+                cache_creation_input_tokens: bad,
+                cache_creation: { ephemeral_5m_input_tokens: bad, ephemeral_1h_input_tokens: bad },
+                server_tool_use: { web_search_requests: bad },
+              },
+            },
+          ),
+          JSON.stringify({ type: 'system', subtype: 'turn_duration', durationMs: bad, timestamp: '2026-11-01T10:00:01.000Z' }),
+          JSON.stringify({ type: 'system', subtype: 'turn_duration', durationMs: 2500, timestamp: '2026-11-01T10:00:02.000Z' }),
+        ),
+      );
+      const r = summary.responses[0]!;
+      expect(r.usage).toEqual({ input: 0, output: 0, cache_read: 0, cache_write_5m: 0, cache_write_1h: 0 });
+      expect(r.webSearchRequests).toBe(0);
+      expect(summary.turnDurationsMs).toEqual([2500]);
+      expect(summary.stats.missingFields).toEqual({
+        'usage.input_tokens': 1,
+        'usage.output_tokens': 1,
+        'usage.cache_read_input_tokens': 1,
+        'usage.cache_creation_input_tokens': 1,
+        'usage.server_tool_use.web_search_requests': 1,
+        'system.durationMs': 1,
+      });
+    }
+  });
+
+  it('does not count an absent web search field as missing', async () => {
+    const summary = await parseText(lines(assistantLine({}, { usage: { ...usage, server_tool_use: { web_fetch_requests: 0 } } })));
+    expect(summary.responses[0]!.webSearchRequests).toBe(0);
+    expect(summary.stats.missingFields).toEqual({});
   });
 
   it('records null usage and counts the missing field', async () => {
@@ -213,6 +442,32 @@ describe('claude code parser', () => {
     const summary = await parseText(lines(assistantLine({ timestamp: undefined })));
     expect(summary.responses[0]!.ts).toBeNull();
     expect(summary.stats.missingFields['assistant.timestamp']).toBe(1);
+  });
+
+  it('counts a human turn and a compact boundary without a valid timestamp', async () => {
+    const summary = await parseText(
+      lines(
+        JSON.stringify({ type: 'user', message: { content: 'hello' } }),
+        JSON.stringify({ type: 'user', timestamp: 'later', message: { content: [{ type: 'text', text: 'x' }] } }),
+        JSON.stringify({ type: 'user', isMeta: true, message: { content: 'meta' } }),
+        JSON.stringify({ type: 'system', subtype: 'compact_boundary' }),
+        JSON.stringify({ type: 'system', subtype: 'other' }),
+      ),
+    );
+    expect(summary.humanTurns).toEqual([]);
+    expect(summary.compactions).toEqual([]);
+    expect(summary.stats.missingFields).toEqual({ 'user.timestamp': 2, 'system.timestamp': 1 });
+  });
+
+  it('accepts only ISO date-time timestamps and stores them in UTC ISO form', async () => {
+    const at = (timestamp: string): string => JSON.stringify({ type: 'mode', timestamp });
+    const summary = await parseText(lines(at('0000000000'), at('2026120112'), at('2026-11-01T12:00:00+02:00'), at('2026-11-01T11:00:00Z')));
+    expect(summary.firstTs).toBe('2026-11-01T10:00:00.000Z');
+    expect(summary.lastTs).toBe('2026-11-01T11:00:00.000Z');
+    const human = await parseText(lines(JSON.stringify({ type: 'user', timestamp: '2026-11-01T10:00:00Z', message: { content: 'x' } })));
+    expect(human.humanTurns).toEqual(['2026-11-01T10:00:00.000Z']);
+    const digits = await parseText(lines(at('0000000000')));
+    expect(digits.firstTs).toBeNull();
   });
 
   it('fingerprints identical inputs identically and different inputs differently', async () => {
@@ -357,10 +612,13 @@ describe('claude code parser', () => {
   it('keeps only the cwd basename, the first branch and the version', async () => {
     const { summary, fixture } = await parseSteps([{ human: 'string' }, resp({ cwd: '/elsewhere/other', branch: 'second' })]);
     const cwd = fixture.sessions[0]!.cwd;
-    expect(summary.firstCwdBasename).toBe(cwd.split('/').pop());
+    expect(summary.firstCwdBasename).toBe(basename(cwd));
     expect(summary.firstGitBranch).toMatch(/^feature\/cnrybranch/);
     expect(summary.version).toBe('2.1.318');
-    expect(JSON.stringify(summary)).not.toContain('/home/');
+    const json = JSON.stringify(summary);
+    expect(json).not.toContain(cwd);
+    expect(json).not.toContain(dirname(cwd));
+    expect(json).not.toContain('/elsewhere');
   });
 
   it('reads Windows cwd paths and unsafe versions', async () => {
@@ -369,6 +627,16 @@ describe('claude code parser', () => {
     );
     expect(summary.firstCwdBasename).toBe('proj');
     expect(summary.version).toBe('(other)');
+  });
+
+  it('stores a project folder name with control, format or line separator characters as (other), like a branch', async () => {
+    const unsafe = ['a\nb', 'a\u0085b', 'a\u200eb', 'a\u202eb', 'a\ufeffb', 'a\u2028b', 'a\u2029b', 'p'.repeat(201)];
+    for (const name of unsafe) {
+      const summary = await parseText(lines(JSON.stringify({ type: 'mode', cwd: `/work/${name}` })));
+      expect(summary.firstCwdBasename, JSON.stringify(name)).toBe('(other)');
+    }
+    const safe = await parseText(lines(JSON.stringify({ type: 'mode', cwd: '/work/projekt zażółć-1' })));
+    expect(safe.firstCwdBasename).toBe('projekt zażółć-1');
   });
 
   it('takes firstTs from the first timestamped record when headRecords is false', async () => {
@@ -481,6 +749,7 @@ describe('claude code parser', () => {
     );
     expect(summary.toolResults.map((r) => r.toolUseId)).toEqual(['toolu_ok']);
     expect(summary.stats.missingFields['tool_result.tool_use_id']).toBe(2);
+    expect(summary.stats.missingFields['tool_use.id']).toBe(1);
     expect(summary.responses[0]!.toolCalls).toMatchObject([{ toolUseId: '', name: 'Read' }]);
   });
 
@@ -494,6 +763,14 @@ describe('claude code parser', () => {
     );
     expect(summary.firstGitBranch).toBe('(other)');
     expect(summary.responses.map((r) => r.gitBranch)).toEqual(['(other)', 'feature/ok branch']);
+  });
+
+  it('stores branches with C1 controls, format characters or line separators as (other)', async () => {
+    const unsafe = ['a\u0085b', 'a\u009bb', 'a\u200eb', 'a\u202eb', 'a\ufeffb', 'a\u2028b', 'a\u2029b'];
+    const summary = await parseText(
+      lines(...unsafe.map((gitBranch, i) => assistantLine({ gitBranch }, { id: `m${i}` })), assistantLine({ gitBranch: 'feat/zażółć-1' }, { id: 'm9' })),
+    );
+    expect(summary.responses.map((r) => r.gitBranch)).toEqual([...unsafe.map(() => '(other)'), 'feat/zażółć-1']);
   });
 
   it('does not double a tool_use repeated on later lines of one message', async () => {
@@ -548,6 +825,24 @@ describe('claude code parser', () => {
 
     const fixture = await writeFixture(tmp(), { seed: 3, sessions: [{ main: [resp()], title: 'Short  one' }] });
     expect(await claudeCodeAdapter.readTitle(fixture.sessions[0]!.mainPath)).toBe('Short one');
+  });
+
+  it('reads lines that span read chunks, with multibyte characters, in both readers', async () => {
+    const path = join(tmp(), 'long.jsonl');
+    // Lines far longer than one read chunk (64 KiB), with a 2 byte character at every position.
+    const pad = '\u00e9'.repeat(70_000);
+    writeFileSync(
+      path,
+      lines(
+        JSON.stringify({ type: 'mode', note: pad }),
+        JSON.stringify({ type: 'ai-title', aiTitle: `\u00e9t\u00e9 ${pad}` }),
+        JSON.stringify({ type: 'mode', note: pad }),
+      ),
+    );
+    const title = await claudeCodeAdapter.readTitle(path);
+    expect(title).toBe(`\u00e9t\u00e9 ${'\u00e9'.repeat(76)}`);
+    const summary = await claudeCodeAdapter.parseFile(path, fp);
+    expect(summary.stats).toMatchObject({ lines: 3, malformed: 0, truncatedLast: false });
   });
 
   it('rejects when the file does not exist', async () => {

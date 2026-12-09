@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
-import { utimes, writeFile } from 'node:fs/promises';
+import { readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { writeFixture, type ResponseSpec, type Step } from '../eval/generator.js';
 import { createFingerprinter } from '../src/fingerprint.js';
@@ -92,7 +92,7 @@ describe('ledger', () => {
     const s = session(ledger, SID_P);
 
     expect(s.project).toBe('demo-proj');
-    expect(s.projectDir).toBe(dirname(fixture.sessions[0]!.mainPath).split('/').pop());
+    expect(s.projectDir).toBe(basename(dirname(fixture.sessions[0]!.mainPath)));
     expect(s.start).toBe('2026-11-01T10:00:00.000Z');
     expect(s.main.summary.lastTs).toBe('2026-11-01T10:00:01.000Z');
     expect(s.end).toBe('2026-11-01T10:10:03.000Z');
@@ -277,6 +277,164 @@ describe('ledger', () => {
     const third = await provider.get();
     expect(third).toBe(second);
     expect(calls).toBe(4);
+  });
+
+  it('breaks ownership ties by main before subagent, then session id, then agent id, with no timestamp last', async () => {
+    const sub = (id: string, msgIds: string[]) => ({
+      id,
+      agentType: 'Explore',
+      model: 'claude-opus-5-5',
+      steps: msgIds.map((m) => resp({ id: m })),
+    });
+    const fixture = await writeFixture(tmp(), {
+      seed: 40,
+      sessions: [
+        {
+          id: SID_P,
+          project: 'proj',
+          main: [resp({ id: 'msg_tie_main' })],
+          subagents: [sub('a00', ['msg_tie_main', 'msg_tie_sub', 'msg_tie_session'])],
+        },
+        {
+          id: SID_Q,
+          project: 'proj',
+          main: [resp({ id: 'msg_tie_main' })],
+          subagents: [sub('b02', ['msg_tie_main', 'msg_tie_sub', 'msg_tie_session']), sub('a01', ['msg_tie_main', 'msg_tie_sub'])],
+        },
+      ],
+    });
+    // Every file gets the same first timestamp, except the ones listed in `none`.
+    const owners = async (none: (path: string) => boolean): Promise<Map<string, string>> => {
+      const adapter: TranscriptAdapter = {
+        ...claudeCodeAdapter,
+        parseFile: async (path, f) => ({
+          ...(await claudeCodeAdapter.parseFile(path, f)),
+          firstTs: none(path) ? null : '2026-11-01T10:00:00.000Z',
+        }),
+      };
+      const ledger = await load(fixture.claudeDir, adapter).ledger;
+      const out = new Map<string, string>();
+      for (const sess of ledger.sessions) {
+        for (const t of [sess.main, ...sess.subagents]) {
+          for (const r of t.owned) out.set(r.msgId, `${sess.id === SID_P ? 'P' : 'Q'}:${t.agentId ?? 'main'}`);
+        }
+      }
+      return out;
+    };
+    const tied = await owners(() => false);
+    expect(tied.get('msg_tie_main')).toBe('Q:main'); // mains first, then the smaller session id (SID_Q)
+    expect(tied.get('msg_tie_sub')).toBe('Q:agent-a01'); // subagents of one session: the smaller agent id
+    expect(tied.get('msg_tie_session')).toBe('Q:agent-b02'); // session id before agent id: Q's b02 before P's a00
+
+    const qMainPath = fixture.sessions[1]!.mainPath;
+    const qMainUndated = await owners((path) => path === qMainPath);
+    expect(qMainUndated.get('msg_tie_main')).toBe('P:main');
+    const onlySubsDated = await owners((path) => !path.includes('subagents'));
+    expect(onlySubsDated.get('msg_tie_main')).toBe('Q:agent-a01');
+  });
+
+  it('provider shares one load between parallel calls and loads again after it settles', async () => {
+    const fixture = await writeFixture(tmp(), {
+      seed: 37,
+      sessions: [
+        { id: SID_P, project: 'proj', main: [resp()] },
+        { id: SID_Q, project: 'proj', main: [resp()] },
+      ],
+    });
+    let calls = 0;
+    const counting: TranscriptAdapter = {
+      ...claudeCodeAdapter,
+      parseFile: (path, f) => {
+        calls++;
+        return claudeCodeAdapter.parseFile(path, f);
+      },
+    };
+    const logger = createMemoryLogger();
+    const provider = createLedgerProvider({ claudeDir: fixture.claudeDir, fp, adapter: counting, store: createMemoryStore(), logger });
+    const [a, b, c] = await Promise.all([provider.get(), provider.get(), provider.get()]);
+    expect(b).toBe(a);
+    expect(c).toBe(a);
+    expect(calls).toBe(2);
+    expect(logger.lines.filter((l) => l.startsWith('agent-ledger ledger_loaded'))).toHaveLength(1);
+
+    // A call after the shared load settled checks the disk again.
+    const touched = new Date('2026-11-21T00:00:00.000Z');
+    await utimes(fixture.sessions[0]!.mainPath, touched, touched);
+    const d = await provider.get();
+    expect(d).not.toBe(a);
+    expect(calls).toBe(3);
+  });
+
+  it('provider picks up a new transcript and drops a removed one', async () => {
+    const fixture = await writeFixture(tmp(), {
+      seed: 38,
+      sessions: [
+        { id: SID_P, project: 'proj', main: [resp()] },
+        { id: SID_Q, project: 'proj', main: [resp()] },
+      ],
+    });
+    const provider = createLedgerProvider({
+      claudeDir: fixture.claudeDir,
+      fp,
+      adapter: claudeCodeAdapter,
+      store: createMemoryStore(),
+      logger: createMemoryLogger(),
+    });
+    const qPath = fixture.sessions[1]!.mainPath;
+    const qText = await readFile(qPath, 'utf8');
+    await rm(qPath);
+    const first = await provider.get();
+    expect(first.sessions.map((s) => s.id)).toEqual([SID_P]);
+
+    await writeFile(qPath, qText);
+    const added = await provider.get();
+    expect(added).not.toBe(first);
+    expect(added.sessions.map((s) => s.id).sort()).toEqual([SID_P, SID_Q].sort());
+    expect(added.stats).toMatchObject({ parsed: 1, cacheHits: 1 });
+
+    await rm(fixture.sessions[0]!.mainPath);
+    const removed = await provider.get();
+    expect(removed).not.toBe(added);
+    expect(removed.sessions.map((s) => s.id)).toEqual([SID_Q]);
+    expect(removed.stats).toMatchObject({ parsed: 0, cacheHits: 1 });
+  });
+
+  it('session end ignores a timestamp that does not parse', async () => {
+    const fixture = await writeFixture(tmp(), {
+      seed: 39,
+      sessions: [
+        {
+          id: SID_P,
+          project: 'proj',
+          main: [resp()],
+          subagents: [
+            { id: 'sub01', agentType: 'Explore', model: 'claude-opus-5-5', steps: [resp()] },
+            { id: 'sub02', agentType: 'Explore', model: 'claude-opus-5-5', steps: [resp()] },
+          ],
+        },
+      ],
+    });
+    const lastTs = new Map<string, string | null>();
+    const adapter: TranscriptAdapter = {
+      ...claudeCodeAdapter,
+      parseFile: async (path, f) => {
+        const summary = await claudeCodeAdapter.parseFile(path, f);
+        const name = path.endsWith('agent-sub01.jsonl') ? 'sub01' : path.endsWith('agent-sub02.jsonl') ? 'sub02' : 'main';
+        const ts = { main: 'not a time', sub01: '2026-11-05T10:00:00.000Z', sub02: 'also not a time' }[name];
+        lastTs.set(name, ts);
+        return { ...summary, lastTs: ts };
+      },
+    };
+    const { ledger } = load(fixture.claudeDir, adapter);
+    const s = session(await ledger, SID_P);
+    expect(lastTs.size).toBe(3);
+    expect(s.end).toBe('2026-11-05T10:00:00.000Z');
+
+    const onlyBad: TranscriptAdapter = {
+      ...claudeCodeAdapter,
+      parseFile: async (path, f) => ({ ...(await claudeCodeAdapter.parseFile(path, f)), lastTs: 'never' }),
+    };
+    expect(session(await load(fixture.claudeDir, onlyBad).ledger, SID_P).end).toBeNull();
   });
 
   it('allResponses orders main before subagents', async () => {

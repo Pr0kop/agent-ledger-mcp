@@ -11,6 +11,7 @@ import {
   usd,
 } from '../src/cost.js';
 import type { CostStateEvent } from '../src/types.js';
+import { mergePricing } from '../src/pricing.js';
 import { loadTable, response as r } from './helpers.js';
 
 const seed = loadTable('pricing.json');
@@ -61,9 +62,30 @@ describe('cost helpers', () => {
     const noUsage = sumResponses([r('claude-opus-5-5', null)], seed);
     expect(noUsage).toMatchObject({ missingUsage: 1, responses: 1, nano: 0 });
     expect(isComplete(noUsage)).toBe(false);
-    const web = sumResponses([r('claude-opus-5-5', { input: 10 }, { webSearchRequests: 2 })], seed);
+    const web = sumResponses([r('claude-opus-5-5', { input: 10 }, { webSearchRequests: 2 })], { ...seed, web_search_per_1000: undefined });
     expect(web.unpricedWebSearch).toBe(2);
     expect(isComplete(web)).toBe(false);
+    expect(isComplete(sumResponses([r('claude-opus-5-5', { input: 10 }, { webSearchRequests: 2 })], seed))).toBe(true);
+  });
+
+  it('prices a response with a usage gap from its usage, counts the gap and is incomplete', () => {
+    const totals = sumResponses(
+      [
+        r('claude-opus-5-5', { input: 1000 }, { usageGaps: ['iterations_multi', 'geo_non_global'] }),
+        r('claude-opus-5-5', { input: 1000 }, { usageGaps: ['geo_non_global'] }),
+        r('claude-opus-5-5', { input: 1000 }),
+      ],
+      seed,
+    );
+    expect(totals.nano).toBe(12_000_000);
+    expect(totals.usageGaps).toEqual({
+      iterations_multi: 1, iterations_other_type: 0, iterations_mismatch: 0, geo_non_global: 2, cache_tier_unknown: 0,
+      usage_count_invalid: 0,
+    });
+    expect(isComplete(totals)).toBe(false);
+    // An unpriced response is already incomplete: its gaps are not counted again.
+    const unpriced = sumResponses([r('claude-mystery-9', { input: 10 }, { usageGaps: ['iterations_multi'] })], seed);
+    expect(unpriced.usageGaps.iterations_multi).toBe(0);
   });
 
   it('hitRate is null with no tokens and empty totals are complete', () => {
@@ -81,10 +103,10 @@ describe('cost helpers', () => {
   });
 
   it('lists unverified models present in the totals', () => {
-    const totals = sumResponses(
-      [r('claude-haiku-5-5', { input: 10 }), r('claude-opus-5-5', { input: 10 }), r('claude-mystery-9', { input: 10 })],
-      seed,
-    );
-    expect(unverifiedModels(totals, seed)).toEqual(['claude-haiku-5-5']);
+    // Every seed model is verified: mark one unverified through an override.
+    const table = mergePricing(seed, { models: { 'claude-haiku-5-5': { verified: false } } });
+    const responses = [r('claude-haiku-5-5', { input: 10 }), r('claude-opus-5-5', { input: 10 }), r('claude-mystery-9', { input: 10 })];
+    expect(unverifiedModels(sumResponses(responses, table), table)).toEqual(['claude-haiku-5-5']);
+    expect(unverifiedModels(sumResponses(responses, seed), seed)).toEqual([]);
   });
 });

@@ -160,6 +160,36 @@ describe('buildCompare', () => {
     expect(res.delta.responses).toEqual({ mean_abs: 8, median_abs: 8, mean_pct: 2 });
   });
 
+  it('rounds the delta from the unrounded means, not from the rounded side values', async () => {
+    // Haiku input costs 0.1 USD per million tokens: 4 tokens = 0.0000004, 16 tokens = 0.0000016.
+    const s = await load({
+      seed: 846,
+      sessions: [one('tiny1', [resp(4, 0, 'claude-haiku-5-5')]), one('tiny2', [resp(16, 0, 'claude-haiku-5-5')], '2026-11-01T11:00:00.000Z')],
+    });
+    const res = buildCompare(pick(s, ['tiny1']), pick(s, ['tiny2']), ctx, []);
+    expect(res.a.cost_usd.mean).toBe(0);
+    expect(res.b.cost_usd.mean).toBe(0.000002);
+    // From the rounded sides this would be 0.000002 and a null percentage (a mean of 0).
+    expect(res.delta.cost_usd).toEqual({ mean_abs: 0.000001, median_abs: 0.000001, mean_pct: 3 });
+  });
+
+  it('counts loop findings of subagents too', async () => {
+    const repeat: Step = { response: { model: 'claude-opus-5-5', usage: { input: 10, output: 10 }, tools: [{ name: 'Read', input: 'same' }] } };
+    const s = await load({
+      seed: 847,
+      sessions: [
+        {
+          ...one('subloop', [resp(10)]),
+          subagents: [{ id: 'l01', agentType: 'Explore', model: 'claude-opus-5-5', steps: [repeat, repeat, repeat] }],
+        },
+        one('noloop', [resp(10)], '2026-11-01T11:00:00.000Z'),
+      ],
+    });
+    const res = buildCompare(pick(s, ['subloop']), pick(s, ['noloop']), ctx, []);
+    expect(res.a.loop_findings.mean).toBe(1);
+    expect(res.b.loop_findings.mean).toBe(0);
+  });
+
   it('leaves sessions without a hit rate or without cost out of those stats', async () => {
     const s = await load({
       seed: 844,
