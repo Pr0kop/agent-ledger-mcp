@@ -10,7 +10,6 @@ import { USAGE_GAPS, type FileSummary } from './types.js';
 
 export const CACHE_FILE = 'summaries-v1.json';
 const FORMAT = 1;
-/** Temp files of a write that was killed before its rename; removed when older than this. */
 const STALE_TEMP_MS = 10 * 60 * 1000;
 const TEMP_FILE = new RegExp(`^${CACHE_FILE.replace(/\./g, '\\.')}\\.\\d+\\.[0-9a-f]+\\.tmp$`);
 
@@ -41,10 +40,7 @@ const ModelUsageSchema = z.object({
   costUSD: z.number(),
 });
 
-/**
- * Every field the ledger and the reports read, down to array elements: an entry that passes is
- * safe to build results from, so a damaged or outdated entry is dropped and its file parsed again.
- */
+/** Every field the ledger and reports read: an entry that fails is dropped and its file parsed again. */
 const SummarySchema = z.object({
   v: z.literal(1),
   firstTs: nullableString,
@@ -104,7 +100,7 @@ async function readEntries(file: string, saltId: string, parser: string, logger:
   try {
     text = await readFile(file, 'utf8');
   } catch (error) {
-    // Missing is the normal first start; any other failure starts empty too, but is logged.
+    // Missing is the normal first start.
     const code = errnoCode(error);
     if (code !== 'ENOENT' && code !== 'ENOTDIR') logger.event('cache_reset');
     return new Map();
@@ -126,7 +122,7 @@ async function readEntries(file: string, saltId: string, parser: string, logger:
   return entries;
 }
 
-/** Removes temp files left by a write that was killed between its two steps. */
+/** Removes temp files left by a write that was killed before its rename. */
 async function removeStaleTemps(dir: string): Promise<void> {
   let names: string[];
   try {
@@ -142,7 +138,7 @@ async function removeStaleTemps(dir: string): Promise<void> {
       const st = await lstat(path);
       if (st.isFile() && now - st.mtimeMs > STALE_TEMP_MS) await rm(path, { force: true });
     } catch {
-      // Gone already or not removable: it is retried at the next start.
+      // Retried at the next start.
     }
   }
 }
@@ -180,9 +176,7 @@ export async function createDiskStore(o: {
       dirty = true;
     },
     async flush(options) {
-      // Keys carry no Claude dir, so an entry nobody touched may belong to another Claude dir that
-      // shares this cache: entries are dropped only when this load touched some (and the caller
-      // allows it), never after a load that found no transcripts.
+      // Keys carry no Claude dir, so an untouched entry may belong to another Claude dir sharing this cache: prune only after a load that touched some.
       const prune = (options?.prune ?? true) && touched.size > 0;
       if (!dirty && (!prune || touched.size === entries.size)) return;
       let kept = entries;

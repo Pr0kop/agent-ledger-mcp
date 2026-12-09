@@ -1,13 +1,12 @@
 import { homedir } from 'node:os';
 import { failureLine, runCli } from '../doctor.js';
 
-// Errors outside runCli (a closed stdout pipe gives EPIPE) would otherwise reach Node's default
-// handler, which prints the message and a stack with the install path.
+// Node's default handler would print the error with a stack that names the install path.
 const fail = (error: unknown): never => {
   try {
     process.stderr.write(failureLine(error));
   } catch {
-    // stderr is gone too: nothing more can be reported
+    // stderr is gone too
   }
   process.exit(1);
 };

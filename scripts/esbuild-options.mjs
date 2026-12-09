@@ -1,7 +1,7 @@
 import { dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-/** The project root: every input path in the bundle and the metafile is relative to it. */
+/** Every input path in the bundle and the metafile is relative to this. */
 export const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 export const ENTRIES = { server: 'src/bin/server.ts', cli: 'src/bin/cli.ts' };
@@ -19,8 +19,7 @@ export function options(outdir) {
     minify: false,
     legalComments: 'none',
     charset: 'utf8',
-    // A symlinked node_modules would otherwise put the link target's relative path in every
-    // module comment of the bundle.
+    // Otherwise a symlinked node_modules puts the link target's path in every module comment.
     preserveSymlinks: true,
     metafile: true,
     banner: {

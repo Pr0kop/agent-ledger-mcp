@@ -107,10 +107,7 @@ const compareShape = { a_session_ids: idList('a_session_ids'), b_session_ids: id
 
 type Args<S extends z.ZodRawShape> = z.output<z.ZodObject<S>>;
 
-/**
- * Keeps a session_cost result within the size cap: lists fewer subagents (they move to
- * subagents_other), down to none, and then fewer top tools, one per try. `build` makes a new result.
- */
+/** Fits the size cap by listing fewer subagents (moved to subagents_other), then fewer top tools. */
 export function fitSessionCost(build: (limits?: SessionCostLimits) => SessionCostResult): SessionCostResult {
   const whole = build();
   const subagents = Math.min(whole.subagents.length, SESSION_COST_LIMITS.subagents);
@@ -123,14 +120,10 @@ export function fitSessionCost(build: (limits?: SessionCostLimits) => SessionCos
   );
 }
 
-/**
- * Keeps a compare_sessions result within the size cap: lists fewer session ids, one per try, taken
- * from the end of the side that lists more; `sessions` keeps each side's count. `whole` is not changed.
- */
+/** Fits the size cap by listing fewer ids of the longer side; `sessions` keeps each side's count. */
 export function fitCompare(whole: CompareResult): CompareResult {
   const a = whole.a.session_ids.length;
   const b = whole.b.session_ids.length;
-  // How many ids each side keeps after `cut` removals, always from the side that still lists more (a first on a tie).
   const kept = (cut: number): [number, number] => {
     let keepA = a;
     let keepB = b;
@@ -159,10 +152,7 @@ export function fitCompare(whole: CompareResult): CompareResult {
   );
 }
 
-/**
- * Runs a tool handler and turns any exception into the fixed internal error sentence. The
- * exception may carry a path or transcript text in its message, so only its kind is logged.
- */
+/** Turns any exception into the fixed internal error; only its kind is logged (it may carry a path). */
 export function guardHandler<A>(
   logger: Logger,
   handler: (args: A) => CallToolResult | Promise<CallToolResult>,
@@ -321,7 +311,6 @@ export function registerTools(server: McpServer, d: ToolDeps): void {
       const seenResolved = new Set<string>();
       const resolveWarnings = new Set<string>();
       const sides: Session[][] = [];
-      // Every id is resolved first; duplicates within a side are dropped before the overlap check.
       for (const inputs of [args.a_session_ids, args.b_session_ids]) {
         const unique = new Map<string, Session>();
         for (const input of inputs) {

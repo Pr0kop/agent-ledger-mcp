@@ -264,8 +264,7 @@ function renderSteps(ctx: Ctx, s: SessionCtx, file: TranscriptFile, steps: Step[
     } else if ('malformed' in step) {
       file.lines.push(`{"type": not json ${ctx.canary('text')}`);
     } else if ('truncated' in step) {
-      // The message comes first so the planted canary survives the cut. No envelope fields: a
-      // cwd or branch canary planted here could be cut off and then never appear in the file.
+      // Message first, so its canary survives the cut; no envelope fields, whose canaries could be cut off.
       const rec: Rec = {
         message: { role: 'user', content: `Cut ${ctx.canary('text')}` },
         type: 'user',
@@ -403,7 +402,7 @@ export async function writeFixture(root: string, spec: FixtureSpec): Promise<Fix
       let title: string;
       if (typeof sess.title === 'string') {
         title = sess.title;
-        // An empty title is written but cannot serve as a canary: every text contains it.
+        // An empty title cannot serve as a canary: every text contains it.
         if (title !== '') canaries.push({ kind: 'title', value: title });
       } else title = make('title');
       const rec = main.envelope('ai-title', main.lastTs);

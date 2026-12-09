@@ -10,8 +10,7 @@ import { createMemoryStore, loadLedger } from '../src/ledger.js';
 import { createMemoryLogger } from '../src/log.js';
 import { claudeCodeAdapter } from '../src/parser/claude-code.js';
 
-// Records every path handed to the fs calls that list, stat or open something,
-// and fails the calls listed in `failures` (key '<call> <path>', value an errno code).
+// Records the paths of fs calls and fails those in `failures` ('<call> <path>' -> errno code).
 const fsSpy = vi.hoisted(() => {
   const paths: string[] = [];
   const failures = new Map<string, string>();

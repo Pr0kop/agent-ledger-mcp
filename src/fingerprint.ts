@@ -12,7 +12,7 @@ export interface Fingerprinter {
   key(value: string): string; // 32 hex, cache keys
 }
 
-/** Canonical JSON of a value that came from JSON.parse (no functions, symbols, bigints or cycles). */
+/** For values from JSON.parse: no functions, symbols, bigints or cycles. */
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== 'object') {
     if (typeof value === 'number' && !Number.isFinite(value)) return 'null';
@@ -53,7 +53,6 @@ const RETRY_DELAY_MS = 20;
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 const hex = (salt: Buffer): string => `${salt.toString('hex')}\n`;
 
-/** Writes a complete salt to a new temp file next to `file` (mode 0600) and returns its path. */
 async function writeTemp(file: string, salt: Buffer, logger: Logger): Promise<string> {
   const tmp = `${file}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   await writeFile(tmp, hex(salt), { flag: 'wx', mode: 0o600 });
@@ -61,10 +60,7 @@ async function writeTemp(file: string, salt: Buffer, logger: Logger): Promise<st
   return tmp;
 }
 
-/**
- * Creates the salt file with its whole content in one step, so a concurrent start never reads it
- * half written: false when another process created it first.
- */
+/** Links a complete temp file into place, so it is never read half written; false if it already exists. */
 async function createSalt(file: string, salt: Buffer, logger: Logger): Promise<boolean> {
   const tmp = await writeTemp(file, salt, logger);
   try {
@@ -88,7 +84,7 @@ async function createSalt(file: string, salt: Buffer, logger: Logger): Promise<b
 
 async function readSalt(file: string): Promise<string> {
   let content = '';
-  // A salt file written by an older version may be seen empty for a moment while it is created.
+  // The no-hard-link fallback in createSalt writes in place, so another process may read the file empty for a moment.
   for (let attempt = 0; attempt <= READ_RETRIES; attempt++) {
     content = (await readFile(file, 'utf8')).trim();
     if (content !== '' || attempt === READ_RETRIES) break;
@@ -97,7 +93,6 @@ async function readSalt(file: string): Promise<string> {
   return content;
 }
 
-/** The trimmed salt file content, or null when there is no salt file yet. */
 async function readExistingSalt(file: string): Promise<string | null> {
   try {
     return await readSalt(file);
@@ -109,20 +104,17 @@ async function readExistingSalt(file: string): Promise<string | null> {
 
 export async function loadOrCreateSalt(configDir: string, logger: Logger): Promise<Buffer> {
   const file = join(configDir, 'salt');
-  // A valid salt is used as it is, with no write and no mode change, so a config dir that is
-  // read-only (a read-only mount, a sandbox) keeps working once it holds a salt.
+  // A valid salt is used with no write or mode change, so a read-only config dir keeps working.
   let content = await readExistingSalt(file);
   if (content === null) {
     await makePrivateDir(configDir, logger);
     const created = randomBytes(32);
     if (await createSalt(file, created, logger)) return created;
-    // Another process created it first.
     content = await readSalt(file);
   }
   if (SALT_PATTERN.test(content)) return Buffer.from(content, 'hex');
 
-  // Replaced by rename, so a reader sees the old or the new file, never a partial one. Two
-  // processes replacing at once both read back what is on disk after their rename.
+  // Replaced by rename, so a reader never sees a partial file; each writer reads back what is on disk.
   const replacement = randomBytes(32);
   const tmp = await writeTemp(file, replacement, logger);
   try {

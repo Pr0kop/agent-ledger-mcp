@@ -14,7 +14,7 @@ import { startHarness, type Harness } from './harness.js';
 const MODES: LabelMode[] = ['basic', 'none', 'full'];
 const never: CanaryKind[] = ['prompt', 'input', 'output', 'error', 'path', 'text', 'thinking', 'desc'];
 const IDS = ['pv0001', 'pv0002', 'pv0003'] as const;
-/** A working directory the first session moves to: no part of it may reach any output. */
+/** The first session moves here: no part of it may reach any output. */
 const MOVED_CWD = '/srv/moved-workdir/inner';
 
 const opus = (tools: ToolSpec[] = [], extra: Partial<ResponseSpec> = {}): Step => ({
@@ -24,11 +24,7 @@ const sonnet = (tools: ToolSpec[]): Step => ({
   response: { model: 'claude-sonnet-5-5', usage: { input: 200, output: 40, cache_write_5m: 300 }, tools, thinking: true },
 });
 
-/**
- * Three sessions with titles, subagents and their meta, a compaction, cost-state, every loop rule,
- * malformed and truncated lines, unknown records, branch and cwd changes and tool-results files.
- * Sessions without a project get the project canary, and every session's default branch is a canary.
- */
+/** Sessions without a project get the project canary; every session's default branch is a canary. */
 const fixture: FixtureSpec = {
   seed: 1399,
   sessions: [
@@ -46,7 +42,7 @@ const fixture: FixtureSpec = {
           text: true,
           usage: { input: 100, output: 50, cache_read: 4000, cache_write_5m: 500, cache_write_1h: 200 },
         }),
-        // R1: with the call above, four identical Read calls
+        // R1, with the call above
         opus([{ name: 'Read', input: 'a' }]),
         opus([{ name: 'Read', input: 'a' }]),
         opus([{ name: 'Read', input: 'a' }]),
@@ -54,14 +50,14 @@ const fixture: FixtureSpec = {
         { human: 'list' },
         { meta: true },
         { compact: true },
-        // R3: four failing Bash calls with distinct inputs and errors
+        // R3
         opus([
           { name: 'Bash', input: 'b1', error: 'e1' },
           { name: 'Bash', input: 'b2', error: 'e2' },
         ]),
         opus([{ name: 'Bash', input: 'b3', error: 'e3' }]),
         opus([{ name: 'Bash', input: 'b4', error: 'e4' }]),
-        // R2: one error repeated with other calls between
+        // R2
         opus([{ name: 'Grep', input: 'g1', error: 'E' }]),
         opus([{ name: 'Edit', input: 'd1' }]),
         opus([{ name: 'Grep', input: 'g2', error: 'E' }]),
@@ -151,7 +147,7 @@ interface Needle {
   value: string;
 }
 
-/** Labels of the needles found in each haystack (lowercased comparison); never the values. */
+/** Labels of the needles found, never the values. */
 function occurrences(needles: Needle[], haystacks: Haystack[]): { needle: string; channel: string }[] {
   const out: { needle: string; channel: string }[] = [];
   for (const h of haystacks) {
@@ -171,7 +167,7 @@ const otherHaystacks = (run: Run): Haystack[] => [
   ...run.doctorErr.map((text, i) => ({ channel: `doctor err #${i}`, text })),
 ];
 
-/** Every file under dir; an empty result on a file system error, whose message would carry a path. */
+/** Empty on a file system error, whose message would carry a path. */
 async function readTree(dir: string): Promise<{ files: number; text: string }> {
   try {
     const entries = await readdir(dir, { recursive: true, withFileTypes: true });
@@ -184,7 +180,7 @@ async function readTree(dir: string): Promise<{ files: number; text: string }> {
   }
 }
 
-/** The transcript counts of the doctor's JSON output; null when it does not parse (the parse error would quote it). */
+/** Null when the JSON does not parse (the parse error would quote it). */
 function parseTranscriptCounts(json: string | undefined): { main: unknown; subagents: unknown } | null {
   try {
     const parsed = JSON.parse(json ?? '') as { transcripts?: { main?: unknown; subagents?: unknown } };
@@ -194,10 +190,7 @@ function parseTranscriptCounts(json: string | undefined): { main: unknown; subag
   }
 }
 
-/**
- * Runs the doctor with every agent-ledger dir pointing at the harness dirs and HOME at a temp dir:
- * twice on the server's warm cache, then once with an empty cache dir, so it parses every file itself.
- */
+/** HOME is a temp dir; two runs on the server's warm cache, then one with an empty cache dir. */
 async function doctor(h: Harness): Promise<{ codes: number[]; out: string[]; err: string[]; home: string }> {
   const home = await mkdtemp(join(tmpdir(), 'agent-ledger-privacy-home-'));
   try {
@@ -365,7 +358,6 @@ describe('privacy canaries', () => {
     for (const mode of MODES) {
       const r = run(mode);
       expect(r.cacheFiles, `${mode}: cache files`).toBeGreaterThan(0);
-      // The cache holds the parsed summaries, so it names the models.
       expect(r.cache.includes('claude-opus-5-5'), `${mode}: cache holds summaries`).toBe(true);
       const needles = asNeedles(ofKinds(r, [...never, 'title']));
       expect(occurrences(needles, [{ channel: `${mode} cache`, text: r.cache }])).toEqual([]);
@@ -378,13 +370,11 @@ describe('privacy canaries', () => {
       expect(r.doctorCodes, `${mode}: doctor exit codes`).toEqual([0, 0, 0]);
       expect(r.logs.length, `${mode}: harness logs`).toBeGreaterThan(0);
       expect(r.logs.some((l) => l.startsWith('agent-ledger ledger_loaded')), `${mode}: ledger_loaded logged`).toBe(true);
-      // The cold run parsed every file: 3 main and 2 subagent transcripts, none from the cache.
       const cold = (r.doctorOut[2] ?? '').split('\n');
       expect(cold.includes('main_transcripts 3'), `${mode}: doctor out #2 counts 3 main transcripts`).toBe(true);
       const loaded = r.doctorErr.filter((l) => l.startsWith('agent-ledger ledger_loaded'));
       expect(loaded.length, `${mode}: one ledger_loaded per doctor run`).toBe(3);
       expect(loaded[2]?.includes('"parsed":5,"cache_hits":0'), `${mode}: the cold run parsed all 5 files`).toBe(true);
-      // The doctor read the fixture: 3 main and 2 subagent transcripts.
       const lines = (r.doctorOut[0] ?? '').split('\n');
       expect(lines.includes('main_transcripts 3'), `${mode}: doctor out #0 counts 3 main transcripts`).toBe(true);
       const t = parseTranscriptCounts(r.doctorOut[1]);

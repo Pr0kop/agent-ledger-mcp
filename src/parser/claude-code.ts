@@ -27,8 +27,7 @@ export const USAGE_KEYS: readonly string[] = [
   'server_tool_use',
   'iterations',
   'inference_geo',
-  // A breakdown of output_tokens (such as the thinking tokens among them), not tokens on top of
-  // them: pricing output_tokens already covers it, so it is known and not priced again.
+  // A breakdown of output_tokens, not tokens on top of them: known, and not priced again.
   'output_tokens_details',
 ];
 
@@ -52,12 +51,11 @@ export const MISSING_FIELD_KEYS: readonly string[] = [
 ];
 
 const SAFE_STAT = /^[A-Za-z0-9_.-]{1,40}$/;
-/** An ISO date and time; a value that passes is stored as `new Date(ms).toISOString()`. */
+/** A value that passes is stored as `new Date(ms).toISOString()`. */
 const SAFE_TS = /^\d{4}-\d{2}-\d{2}T[0-9Z:.+-]{1,29}$/;
 const KNOWN_CACHE_CREATION_KEYS = ['ephemeral_5m_input_tokens', 'ephemeral_1h_input_tokens'];
 const KNOWN_SERVER_TOOL_KEYS = ['web_search_requests', 'web_fetch_requests'];
 const ITERATION_TOKEN_KEYS = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'] as const;
-/** Branch and project folder names: no control or format characters and no line or paragraph separators. */
 const SAFE_BRANCH = /^[^\p{Cc}\p{Cf}\u2028\u2029]{1,200}$/u;
 const TITLE_MAX = 80;
 
@@ -65,12 +63,10 @@ type Obj = Record<string, unknown>;
 
 const isObj = (value: unknown): value is Obj => typeof value === 'object' && value !== null && !Array.isArray(value);
 const isNum = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value);
-/** Token and request counts and durations: anything else is rejected and left out of the price. */
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
-/** Far above what one response can use; a larger token or request count is rejected, so sums stay exact. */
+/** Far above what one response can use; a larger count is rejected, so sums stay exact. */
 const MAX_PER_RESPONSE = 1e9;
 const isTokenCount = (value: unknown): value is number => isCount(value) && value <= MAX_PER_RESPONSE;
-/** A count that is there but rejected; an absent or null one is only a missing field. */
 const isRejectedCount = (value: unknown): boolean => value !== undefined && value !== null && !isTokenCount(value);
 const safeStat = (value: string): string => (SAFE_STAT.test(value) ? value : OTHER);
 const safeBranch = (value: unknown): string | null =>
@@ -92,10 +88,7 @@ function timestampOf(record: Obj): string | null {
   return Number.isFinite(ms) ? new Date(ms).toISOString() : null;
 }
 
-/**
- * Splits a file into lines on the byte level so an unterminated final segment is known. A yielded
- * buffer may share memory with the read chunk: use it before asking for the next line.
- */
+/** A yielded buffer may share memory with the read chunk: use it before asking for the next line. */
 async function* readLines(path: string): AsyncGenerator<{ bytes: Buffer; terminated: boolean }> {
   let pending: Buffer[] = [];
   for await (const chunk of createReadStream(path) as AsyncIterable<Buffer>) {
@@ -131,10 +124,6 @@ interface ParseMaps {
   iterationTypes: Map<string, number>;
 }
 
-/**
- * Flags the usage shapes whose billed tokens may exceed the top-level counts (see USAGE_GAPS).
- * The usual shape, one `message` entry equal to the top level and geo `global`, gives none.
- */
 function iterationGaps(raw: unknown, top: Record<(typeof ITERATION_TOKEN_KEYS)[number], number>, m: ParseMaps, gaps: Set<UsageGap>): void {
   if (!Array.isArray(raw)) return;
   if (raw.length > 1) gaps.add('iterations_multi');
@@ -151,8 +140,6 @@ function iterationGaps(raw: unknown, top: Record<(typeof ITERATION_TOKEN_KEYS)[n
 
 function mapUsage(usage: Obj, m: ParseMaps): { tokens: TokenCounts; gaps: UsageGap[]; webSearchRequests: number } {
   const gaps = new Set<UsageGap>();
-  // A rejected count is left out of the price (used as 0, or a cache write split replaced from the
-  // total), so the response's cost is a lower bound.
   const check = (value: unknown): void => {
     if (isRejectedCount(value)) gaps.add('usage_count_invalid');
   };
@@ -505,7 +492,7 @@ function cleanTitle(raw: string): string | null {
 async function readTitle(path: string): Promise<string | null> {
   let title: string | null = null;
   for await (const { bytes } of readLines(path)) {
-    // Most lines are not titles: test the bytes before decoding the line.
+    // Most lines are not titles: test the bytes before decoding.
     if (!bytes.includes(AI_TITLE)) continue;
     try {
       const parsed: unknown = JSON.parse(bytes.toString('utf8'));

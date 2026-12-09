@@ -406,7 +406,6 @@ describe('generator', () => {
     for (const c of fx.canaries) expect(all).toContain(c.value);
     const tail = raw.slice(raw.lastIndexOf('\n') + 1);
     expect(tail).toContain(texts[4]!);
-    // The truncated line carries no cwd or branch, so no canary is planted that the cut could remove.
     expect(tail).not.toContain('"cwd"');
     expect(tail).not.toContain('"gitBranch"');
   });
@@ -418,7 +417,6 @@ describe('generator', () => {
     await expect(writeFixture(tmp(), session([{ response: { model: 'm', text: false } }]))).rejects.toThrow(
       'a response needs text, thinking or a tool call',
     );
-    // text: false is fine with thinking or a tool call.
     await expect(writeFixture(tmp(), session([{ response: { model: 'm', text: false, thinking: true } }]))).resolves.toBeDefined();
     await expect(writeFixture(tmp(), session([{ response: { model: 'm', text: false, tools: [{ name: 'Read' }] } }]))).resolves.toBeDefined();
   });

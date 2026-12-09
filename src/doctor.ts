@@ -132,10 +132,7 @@ interface Special {
 }
 const baseModel = (model: string): string => model.replace(/-\d{8}$/, '');
 
-/**
- * Transcript responses of a model (date suffix removed) priced above a tier threshold, counted only
- * in sessions whose cost-state names that model, with the sum of what their tier adds to base prices.
- */
+/** Above-threshold responses per model, counted only in sessions whose cost-state names the model. */
 interface TierAcc {
   responses: number;
   surchargeNano: number;
@@ -164,7 +161,6 @@ function priceCheck(
   tier: TierAcc | undefined,
 ): DoctorReport['price_check'][number] {
   const check = priceCheckBase(model, acc, table, tier);
-  // Claude Code's cost per model may include premiums the check prices at standard rates.
   const notes = check.note === null ? [] : [check.note];
   if (special !== undefined && special.speed > 0) notes.push(`transcripts show ${special.speed} non-standard speed responses`);
   if (special !== undefined && special.geo > 0) notes.push(`transcripts show ${special.geo} non-global geo responses`);
@@ -181,7 +177,7 @@ function priceCheckBase(
   const base = { model, known: entry !== null, verified: entry === null ? null : entry.verified, sessions: acc.sessions };
   if (entry === null) return { ...base, ratio: null, note: 'unknown model' };
 
-  // Same pricing code path as the transcripts, on the summed counts and without tier pricing.
+  // Base prices only: the summed counts cannot say which responses crossed a tier threshold.
   const flat: ModelPricing = { ...entry };
   delete flat.tiers;
   const flatTable: PricingTable = { ...table, models: { ...table.models, [model]: flat } };
@@ -211,8 +207,6 @@ function priceCheckBase(
   if (!(acc.costUSD > 0)) return { ...base, ratio: null, note: 'no reported cost' };
   const reportedNano = acc.costUSD * 1e9;
   if (entry.tiers === undefined || entry.tiers.length === 0) return { ...base, ratio: ratio(cost.nano / reportedNano), note: null };
-  // The aggregates cannot say which responses crossed a threshold; the transcripts can, so the
-  // second ratio adds the tier surcharge of those responses to the base-price estimate.
   const above = tier?.responses ?? 0;
   const withTiers = ratio((cost.nano + (tier?.surchargeNano ?? 0)) / reportedNano);
   return {

@@ -26,10 +26,7 @@ export interface Harness {
   close(): Promise<void>;
 }
 
-/**
- * Writes the fixture under a fresh temp dir and connects a client to an in-process server that
- * reads only that dir: fixed salt, eval prices by default, memory logger, disk cache.
- */
+/** Connects a client to an in-process server that reads only a fresh temp dir holding the fixture. */
 export async function startHarness(
   spec: FixtureSpec,
   o: {

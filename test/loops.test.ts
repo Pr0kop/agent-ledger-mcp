@@ -22,7 +22,6 @@ const SHARE = 1_400_000;
 function call(pos: number, o: Partial<CallRecord> = {}): CallRecord {
   return { pos, name: 'Read', fp: 'fp-a', isError: false, errorFp: null, costShareNano: SHARE, costComplete: true, unpricedKey: null, ...o };
 }
-/** Fills positions 0..max with distinct filler calls, then overrides the given ones. */
 function seq(max: number, at: Record<number, Partial<CallRecord>>): CallRecord[] {
   return Array.from({ length: max + 1 }, (_, pos) => call(pos, { fp: `filler-${pos}`, name: 'Other', ...at[pos] }));
 }

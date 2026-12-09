@@ -10,7 +10,6 @@ describe('test setup', () => {
     expect(inTmp(process.env.XDG_CONFIG_HOME)).toBe(true);
     expect(inTmp(process.env.XDG_CACHE_HOME)).toBe(true);
     expect(inTmp(process.env.AGENT_LEDGER_CLAUDE_DIR)).toBe(true);
-    // Every variable test/setup.ts removes: none may reach a test from the machine it runs on.
     for (const name of [
       'CLAUDE_CODE_SESSION_ID',
       'CLAUDE_CONFIG_DIR',

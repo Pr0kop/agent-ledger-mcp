@@ -16,7 +16,6 @@ import { VERSION } from '../src/version.js';
 
 const LOG_LINE = /^agent-ledger [a-z_]+(?: \{(?:"[a-z_]+":(?:-?\d+(?:\.\d+)?|true|false))(?:,"[a-z_]+":(?:-?\d+(?:\.\d+)?|true|false))*\})?$/;
 
-/** Resolves with the promise, or rejects with `message` when it takes longer than `ms`. */
 async function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const late = new Promise<never>((_, reject) => {
@@ -29,7 +28,7 @@ async function withTimeout<T>(promise: Promise<T>, ms: number, message: string):
   }
 }
 
-/** The test process environment (already isolated by the setup file) plus the given overrides. */
+/** process.env is already isolated by the setup file. */
 function childEnv(overrides: Record<string, string>): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
@@ -89,7 +88,6 @@ describe('bundle', () => {
       }
       await withTimeout(stderrDone, 5000, 'the server did not close stderr within 5 s after the client closed');
 
-      // The server used the configured directories for its salt and cache.
       expect(existsSync(join(configDir, 'salt'))).toBe(true);
       expect(existsSync(join(cacheDir, CACHE_FILE))).toBe(true);
       const lines = stderr.trim().split('\n');
@@ -152,7 +150,7 @@ describe('bundle', () => {
         child.kill('SIGKILL');
       }, 15000);
 
-      // The client goes away: its end of the server's stdout is closed before the first response.
+      // The client's end of the server's stdout is closed before the first response.
       child.stdout.destroy();
       const initialize = {
         jsonrpc: '2.0',

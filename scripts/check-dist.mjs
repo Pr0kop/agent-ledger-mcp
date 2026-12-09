@@ -8,7 +8,6 @@ const FRESH = join(ROOT, '.cache', 'dist-check');
 
 const isMissing = (error) => typeof error === 'object' && error !== null && error.code === 'ENOENT';
 
-/** The sorted file names of dir; none when dir does not exist. Any other failure stops the check. */
 async function files(dir) {
   try {
     return (await readdir(dir)).sort();
@@ -18,7 +17,6 @@ async function files(dir) {
   }
 }
 
-/** The bytes of dir/name; null when the file does not exist. Any other failure stops the check. */
 async function content(dir, name) {
   try {
     return await readFile(join(dir, name));

@@ -32,7 +32,6 @@ export interface LoopOptions {
 export const DEFAULT_LOOP_OPTIONS: LoopOptions = { minRepeats: 3, window: 15 };
 export const R3_MIN_RUN = 4;
 
-/** Tool calls of one transcript in order, each with its share of the owning response's cost. */
 export function callSequence(t: Transcript, table: PricingTable): CallRecord[] {
   const resultById = new Map(t.summary.toolResults.map((r) => [r.toolUseId, r]));
   const out: CallRecord[] = [];

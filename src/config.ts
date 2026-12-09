@@ -10,7 +10,7 @@ export interface Config {
   pricingOverridePath: string;
   sessionIdEnv: string | null;
   cwd: string;
-  /** Path variables set to a relative path, which counts as unset (it would follow the server's cwd). */
+  /** Relative path variables count as unset: they would follow the server's cwd. */
   relativePathsIgnored: number;
 }
 
@@ -44,9 +44,8 @@ export function loadConfig(
   for (const name of PATH_VARIABLES) {
     const value = env[name];
     if (value === undefined || value === '') continue;
-    // Directories are normalized, so `..` and `.` never walk through folders created on the way.
-    // The pricing override is a file that is only read, so it is used as given: `..` after a
-    // symbolic link then goes up from the link's target, as the file system reads it.
+    // Directories are normalized so `..` never walks through a folder created on the way; the pricing file is only
+    // read, so `..` keeps its file system meaning after a symlink.
     if (isAbsolute(value)) paths[name] = name === 'AGENT_LEDGER_PRICING' ? value : resolve(value);
     else relativePathsIgnored++;
   }

@@ -28,7 +28,7 @@ export interface CostTotals {
   unpriced: string[];
   missingUsage: number;
   unpricedWebSearch: number;
-  /** Priced responses per usage gap: each makes the cost a lower bound. */
+  /** Priced responses per usage gap. */
   usageGaps: Record<UsageGap, number>;
   models: Record<string, ModelTotals>;
 }
@@ -50,8 +50,7 @@ export function sumResponses(rs: Iterable<ResponseEvent>, table: PricingTable): 
     nano: 0, writeNano: 0, tokens: emptyTokens(), responses: 0, unpricedResponses: 0,
     unpriced: [], missingUsage: 0, unpricedWebSearch: 0,
     usageGaps: Object.fromEntries(USAGE_GAPS.map((g) => [g, 0])) as Record<UsageGap, number>,
-    // A null prototype keeps a model id such as `__proto__` an ordinary key; it is copied to a
-    // plain object before it is returned.
+    // A null prototype keeps a model id such as `__proto__` an ordinary key.
     models: Object.create(null) as Record<string, ModelTotals>,
   };
   const unpriced = new Set<string>();

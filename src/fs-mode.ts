@@ -2,12 +2,7 @@ import { chmod, mkdir } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { errnoCode, type Logger } from './log.js';
 
-/**
- * Sets the mode of a file or directory this code has just created. It was created with at most
- * these bits, so a file system that cannot set them (EPERM, EROFS, ENOTSUP and the like) only keeps
- * the bits an unusual umask removed: that is logged without details and the work goes on. A path
- * that is gone (ENOENT) still fails.
- */
+/** Created with at most these bits, so a failed chmod is only logged; a missing path still fails. */
 export async function restrictMode(path: string, mode: number, logger: Logger): Promise<void> {
   try {
     await chmod(path, mode);
@@ -18,10 +13,8 @@ export async function restrictMode(path: string, mode: number, logger: Logger): 
 }
 
 /**
- * Creates `dir` and its missing parents with mode 0700 whatever the umask. The path is normalized
- * first, so `..` never walks through a folder created on the way. Only directories created here, on
- * the chain from the first one mkdir created down to `dir`, get that mode: an existing one, such as
- * a shared directory a variable points at or any of its parents, keeps its own.
+ * Mode 0700 whatever the umask, but only for directories created here (a shared one keeps its own).
+ * Normalized first, so `..` never walks through a folder created on the way.
  */
 export async function makePrivateDir(dir: string, logger: Logger): Promise<void> {
   const target = resolve(dir);

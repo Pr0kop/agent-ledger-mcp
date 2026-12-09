@@ -33,7 +33,6 @@ describe('loadConfig', () => {
       '/h',
     );
     expect(c).toMatchObject({ claudeDir: '/x/claude', configDir: '/x/cfg', cacheDir: '/x/cache' });
-    // The override is a file that is only read: it is used as given, as the file system reads it.
     expect(c.pricingOverridePath).toBe('/x/p/../p.json');
     const xdg = loadConfig({ XDG_CONFIG_HOME: '/y/missing/../conf', XDG_CACHE_HOME: '/y/c/..//cache' }, '/w', '/h');
     expect(xdg).toMatchObject({ configDir: '/y/conf/agent-ledger', cacheDir: '/y/cache/agent-ledger' });

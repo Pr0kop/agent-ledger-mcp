@@ -37,7 +37,6 @@ describe('pricing table', () => {
     expect(seed.models['claude-fable-5-2']).toEqual({
       verified: true, input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16,
     });
-    // Haiku's base and tier prices were checked against Claude Code's recorded costs.
     expect(seed.models['claude-haiku-5-5']).toEqual({
       verified: true, input: 0.1, output: 0.5, cache_read: 0.01, cache_write_5m: 0.125, cache_write_1h: 0.2,
       tiers: [{ above_prompt_tokens: 100000, input: 0.5, output: 2.5, cache_read: 0.05, cache_write_5m: 0.625, cache_write_1h: 1 }],

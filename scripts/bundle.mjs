@@ -7,7 +7,7 @@ export const NOTICES_FILE = 'THIRD_PARTY_NOTICES.txt';
 const RULE = '='.repeat(80);
 const THIN_RULE = '-'.repeat(80);
 const LICENSE_FILE = /^(licen[cs]e|copying)([.-]|$)/i;
-// The package dir of a bundled file: the part up to the last node_modules/<name> or node_modules/@scope/<name>.
+// A bundled file's package dir: up to the last node_modules/<name> or node_modules/@scope/<name>.
 const PACKAGE_PATH = /^(.*node_modules\/((?:@[^/]+\/)?[^/]+))\//;
 
 // Code unit order, so the output does not depend on the locale.
@@ -21,7 +21,6 @@ async function licenseText(dir, name) {
   return { source: files.join(', '), text: texts.join('\n\n') };
 }
 
-/** The notices of every package the bundles contain, sorted by name and version, with the license text each package ships. */
 export async function thirdPartyNotices(metafile, baseDir = ROOT) {
   const packages = new Map();
   for (const input of Object.keys(metafile.inputs)) {
@@ -49,7 +48,6 @@ export async function thirdPartyNotices(metafile, baseDir = ROOT) {
   return [preamble, ...entries.map((entry) => entry.block)].join('\n');
 }
 
-/** Bundles server.js and cli.js into outdir and writes the notices of the packages they contain. */
 export async function bundle(outdir) {
   const { metafile } = await build(options(outdir));
   await writeFile(join(outdir, NOTICES_FILE), await thirdPartyNotices(metafile));
@@ -58,16 +56,13 @@ export async function bundle(outdir) {
 
 const isErrno = (error, code) => typeof error === 'object' && error !== null && error.code === code;
 
-/**
- * Builds into a fresh dir under workDir and swaps it in as outDir only when the build succeeded,
- * so a failed build leaves the previous bundle in place. workDir must be on outDir's file system.
- */
+/** Swaps the build in only when it succeeded; workDir must be on outDir's file system. */
 export async function buildInto(outDir, workDir, make = bundle) {
   await mkdir(workDir, { recursive: true });
   const fresh = await mkdtemp(join(workDir, 'dist-build-'));
   const previous = `${fresh}-previous`;
   try {
-    // mkdtemp creates the dir with mode 0700; the bundle dir is an ordinary directory.
+    // mkdtemp creates the dir with mode 0700; the bundle dir is an ordinary one.
     await chmod(fresh, 0o755);
     await make(fresh);
   } catch (error) {

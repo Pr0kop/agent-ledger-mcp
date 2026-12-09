@@ -9,7 +9,7 @@ export interface GoldenCall {
   expect?: Record<string, unknown>;
   /** The exact error text; the call must fail. */
   expectError?: string;
-  /** Strings that must not occur anywhere in the JSON of the structured result. */
+  /** Strings that must not occur in the JSON of the structured result. */
   absent?: string[];
 }
 

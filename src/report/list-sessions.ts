@@ -77,7 +77,7 @@ const DAY_MS = 86_400_000;
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
 
-/** The UTC midnight of a calendar date, or null when the date does not exist (2026-02-30). */
+/** Null when the date does not exist (2026-02-30). */
 function dayStart(y: string, m: string, d: string): number | null {
   const ms = Date.UTC(Number(y), Number(m) - 1, Number(d));
   const back = new Date(ms);
@@ -86,7 +86,7 @@ function dayStart(y: string, m: string, d: string): number | null {
   return same ? ms : null;
 }
 
-/** Epoch ms of a `since` or `until` value; a date-only `until` is the next UTC midnight. Null when invalid. */
+/** A date-only `until` is the next UTC midnight. */
 export function parseDateBound(value: string, kind: 'since' | 'until'): number | null {
   const day = DATE_ONLY.exec(value);
   if (day !== null) {
