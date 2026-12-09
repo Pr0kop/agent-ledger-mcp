@@ -1,0 +1,8 @@
+{
+  "name": "agent-ledger",
+  "description": "Cost, cache efficiency, loops and before/after comparisons for your Claude Code sessions, computed locally from the transcripts on disk. Returns numbers only.",
+  "version": "0.1.0",
+  "author": { "name": "Bartłomiej Prokopczuk" },
+  "license": "MIT",
+  "keywords": ["cost", "tokens", "cache", "mcp", "observability"]
+}

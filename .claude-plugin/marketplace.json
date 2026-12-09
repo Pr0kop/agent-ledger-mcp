@@ -1,0 +1,15 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "agent-ledger",
+  "description": "Marketplace for the agent-ledger plugin.",
+  "owner": { "name": "Bartłomiej Prokopczuk" },
+  "plugins": [
+    {
+      "name": "agent-ledger",
+      "description": "Cost, cache efficiency, loops and before/after comparisons for your Claude Code sessions, computed locally from the transcripts on disk. Returns numbers only.",
+      "version": "0.1.0",
+      "source": "./",
+      "category": "development"
+    }
+  ]
+}
